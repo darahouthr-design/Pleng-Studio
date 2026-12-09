@@ -36,6 +36,7 @@ export const SponsorSpotlight: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isChimePlaying, setIsChimePlaying] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [logoFailed, setLogoFailed] = useState(false);
 
   const playGoldenSignature = useCallback(() => {
     setIsChimePlaying(true);
@@ -100,9 +101,21 @@ export const SponsorSpotlight: React.FC = () => {
         />
 
         <div className="relative px-4 py-3.5 sm:px-6 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          {/* Left: Golden Crest & Highlighted Credit */}
+          {/* Left: Official Brand Crest & Highlighted Credit */}
           <div className="flex items-center gap-4 min-w-0">
-            <GoldenCrest size={48} />
+            {logoFailed ? (
+              <GoldenCrest size={48} />
+            ) : (
+              <div className="h-14 w-[84px] sm:h-16 sm:w-[96px] rounded-lg overflow-hidden border border-amber-400/40 bg-[#000814] flex items-center justify-center shrink-0 shadow-[0_4px_16px_rgba(245,158,11,0.2)]">
+                <img
+                  src="/assets/aistudio/Khmer_Gold_Pleng_Studio_Emblem_754db9a9.png"
+                  alt="Pleng Studio Official Logo"
+                  referrerPolicy="no-referrer"
+                  onError={() => setLogoFailed(true)}
+                  className="w-full h-full object-contain"
+                />
+              </div>
+            )}
 
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2 text-xs text-amber-200/85 font-medium">
@@ -175,7 +188,19 @@ export const SponsorSpotlight: React.FC = () => {
             <div className="relative p-6 space-y-5">
               <div className="flex items-start justify-between gap-4">
                 <div className="flex items-center gap-3.5">
-                  <GoldenCrest size={52} />
+                  {logoFailed ? (
+                    <GoldenCrest size={52} />
+                  ) : (
+                    <div className="h-14 w-[84px] rounded-lg overflow-hidden border border-amber-400/40 bg-[#000814] flex items-center justify-center shrink-0">
+                      <img
+                        src="/assets/aistudio/Khmer_Gold_Pleng_Studio_Emblem_754db9a9.png"
+                        alt="Pleng Studio Official Logo"
+                        referrerPolicy="no-referrer"
+                        onError={() => setLogoFailed(true)}
+                        className="w-full h-full object-contain"
+                      />
+                    </div>
+                  )}
                   <div>
                     <div className="text-xs text-amber-300/90 font-medium">
                       អ្នកឧបត្ថម្ភកម្មវិធីផ្លូវការ · Pleng Studio

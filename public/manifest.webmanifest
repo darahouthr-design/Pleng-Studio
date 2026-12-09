@@ -1,0 +1,31 @@
+{
+  "id": "/",
+  "name": "Pleng Studio — កម្មវិធីបង្កើត និង Mix ភ្លេង",
+  "short_name": "Pleng Studio",
+  "description": "កម្មវិធីបង្កើត និង Mix ភ្លេងដោយមាន បាស់ ហ្គីតា ព្យាណូ ស្គរ និងឧបករណ៍ជាច្រើនទៀត ព្រមទាំងអាចទាញយករក្សាទុកក្នុងទូរស័ព្ទដៃបាន។",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#000814",
+  "theme_color": "#000814",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

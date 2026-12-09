@@ -530,9 +530,17 @@ export default function App() {
               e.preventDefault();
               setActiveView('studio');
             }}
-            className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+            className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
           >
-            Pleng Studio
+            <span className="h-9 w-[54px] rounded-md overflow-hidden border border-amber-400/35 bg-[#000814] flex items-center justify-center shrink-0 shadow-[0_2px_10px_rgba(245,158,11,0.18)]">
+              <img
+                src="/assets/aistudio/Khmer_Gold_Pleng_Studio_Emblem_754db9a9.png"
+                alt="Pleng Studio Logo"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain"
+              />
+            </span>
+            <span>Pleng Studio</span>
           </a>
 
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-300">
