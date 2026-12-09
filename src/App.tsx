@@ -77,6 +77,7 @@ export default function App() {
     strings: 0,
     lead: 0,
   });
+  const [laneSteps, setLaneSteps] = useState<Record<string, number>>({});
   const [isExportOpen, setIsExportOpen] = useState(false);
   const [isLibraryOpen, setIsLibraryOpen] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -103,9 +104,13 @@ export default function App() {
     studioAudio.setTrackStepsListener((steps) => {
       setTrackSteps(steps);
     });
+    studioAudio.setLaneStepsListener((steps) => {
+      setLaneSteps(steps);
+    });
     return () => {
       studioAudio.setStepListener(null);
       studioAudio.setTrackStepsListener(null);
+      studioAudio.setLaneStepsListener(null);
       studioAudio.stop();
     };
   }, []);
@@ -155,6 +160,11 @@ export default function App() {
           nextSteps[step] = updatedNotes;
         }
 
+        const nextStepLengths = { ...(track.stepLengths ?? {}) };
+        if (hasNote) {
+          delete nextStepLengths[`${step}:${midi}`];
+        }
+
         return {
           ...prev,
           updatedAt: Date.now(),
@@ -163,6 +173,7 @@ export default function App() {
             [instrument]: {
               ...track,
               steps: nextSteps,
+              stepLengths: nextStepLengths,
             },
           },
         };
@@ -190,6 +201,13 @@ export default function App() {
           nextSteps[step] = updatedNotes;
         }
 
+        const nextStepLengths = { ...(track.stepLengths ?? {}) };
+        if (allPresent) {
+          groupNotes.forEach((n) => {
+            delete nextStepLengths[`${step}:${n}`];
+          });
+        }
+
         return {
           ...prev,
           updatedAt: Date.now(),
@@ -198,6 +216,43 @@ export default function App() {
             [instrument]: {
               ...track,
               steps: nextSteps,
+              stepLengths: nextStepLengths,
+            },
+          },
+        };
+      });
+    },
+    []
+  );
+
+  // Stretch or shrink a note cell across steps ("${step}:${midi}" -> step span >= 1)
+  const handleSetStepLength = useCallback(
+    (instrument: InstrumentId, step: number, midi: number, span: number) => {
+      const clampedSpan = Math.max(1, Math.min(64, Math.round(span)));
+      setProject((prev) => {
+        const track = prev.tracks[instrument];
+        const existing = track.steps[step] ?? [];
+        const nextSteps = { ...track.steps };
+        if (!existing.includes(midi)) {
+          nextSteps[step] = [...existing, midi];
+        }
+
+        const nextStepLengths = { ...(track.stepLengths ?? {}) };
+        if (clampedSpan <= 1) {
+          delete nextStepLengths[`${step}:${midi}`];
+        } else {
+          nextStepLengths[`${step}:${midi}`] = clampedSpan;
+        }
+
+        return {
+          ...prev,
+          updatedAt: Date.now(),
+          tracks: {
+            ...prev.tracks,
+            [instrument]: {
+              ...track,
+              steps: nextSteps,
+              stepLengths: nextStepLengths,
             },
           },
         };
@@ -277,6 +332,33 @@ export default function App() {
     }));
   }, []);
 
+  const handleUpdateNoteSpeed = useCallback(
+    (instrument: InstrumentId, midi: number, speed: number | null) => {
+      setProject((prev) => {
+        const track = prev.tracks[instrument];
+        const trackSpeed = track.speedMultiplier ?? 1;
+        const nextNoteSpeeds = { ...(track.noteSpeeds ?? {}) };
+        if (speed === null || Math.abs(speed - trackSpeed) < 0.01) {
+          delete nextNoteSpeeds[midi];
+        } else {
+          nextNoteSpeeds[midi] = Math.max(0.25, Math.min(2.5, Number(speed.toFixed(2))));
+        }
+        return {
+          ...prev,
+          updatedAt: Date.now(),
+          tracks: {
+            ...prev.tracks,
+            [instrument]: {
+              ...track,
+              noteSpeeds: nextNoteSpeeds,
+            },
+          },
+        };
+      });
+    },
+    []
+  );
+
   const handleUpdateMaster = useCallback((patch: Partial<MasterEffects>) => {
     setProject((prev) => ({
       ...prev,
@@ -355,11 +437,19 @@ export default function App() {
         const track = prev.tracks[id];
         const nextSteps: Record<number, number[]> = {};
         const nextReverbs: Record<number, number> = {};
+        const nextStepLengths: Record<string, number> = {};
 
         for (let s = 0; s < prev.stepCount; s++) {
           const srcStep = s % sourceSpan;
-          if (track.steps[srcStep]?.length) {
-            nextSteps[s] = [...track.steps[srcStep]];
+          const srcNotes = track.steps[srcStep];
+          if (srcNotes?.length) {
+            nextSteps[s] = [...srcNotes];
+            srcNotes.forEach((m) => {
+              const len = track.stepLengths?.[`${srcStep}:${m}`];
+              if (len && len > 1) {
+                nextStepLengths[`${s}:${m}`] = len;
+              }
+            });
           }
           if (track.stepReverbs?.[srcStep]) {
             nextReverbs[s] = track.stepReverbs[srcStep];
@@ -369,6 +459,7 @@ export default function App() {
         nextTracks[id] = {
           ...track,
           steps: nextSteps,
+          stepLengths: nextStepLengths,
           stepReverbs: nextReverbs,
         };
       });
@@ -391,6 +482,7 @@ export default function App() {
         [instrument]: {
           ...prev.tracks[instrument],
           steps: {},
+          stepLengths: {},
           stepReverbs: {},
         },
       },
@@ -408,16 +500,21 @@ export default function App() {
         setProject((prev) => {
           const nextTracks = { ...prev.tracks };
           targets.forEach((targetInst) => {
-            const recStep = studioAudio.getTrackCurrentStep(targetInst) % prev.stepCount;
             const track = prev.tracks[targetInst];
-            const existing = track.steps[recStep] ?? [];
-            const merged = Array.from(new Set([...existing, ...notes])).sort((a, b) => a - b);
+            const nextSteps = { ...track.steps };
+            notes.forEach((midi) => {
+              const recStep =
+                track.noteSpeeds?.[midi] !== undefined
+                  ? studioAudio.getLaneCurrentStep(targetInst, midi) % prev.stepCount
+                  : studioAudio.getTrackCurrentStep(targetInst) % prev.stepCount;
+              const existing = nextSteps[recStep] ?? [];
+              if (!existing.includes(midi)) {
+                nextSteps[recStep] = [...existing, midi].sort((a, b) => a - b);
+              }
+            });
             nextTracks[targetInst] = {
               ...track,
-              steps: {
-                ...track.steps,
-                [recStep]: merged,
-              },
+              steps: nextSteps,
             };
           });
           return {
@@ -481,6 +578,7 @@ export default function App() {
         nextTracks[id] = {
           ...nextTracks[id],
           speedMultiplier: 1,
+          noteSpeeds: {},
         };
       });
       return {
@@ -504,6 +602,7 @@ export default function App() {
           reverbSend: base.tracks[id].reverbSend,
           delaySend: base.tracks[id].delaySend,
           speedMultiplier: 1,
+          noteSpeeds: {},
           transpose: 0,
           muted: false,
           solo: false,
@@ -727,13 +826,16 @@ export default function App() {
               activeInstrument={activeInstrument}
               currentStep={currentStep}
               trackSteps={trackSteps}
+              laneSteps={laneSteps}
               isPlaying={isPlaying}
               onSelectInstrument={setActiveInstrument}
               onToggleStepNote={handleToggleStepNote}
               onToggleStepNotesGroup={handleToggleStepNotesGroup}
+              onSetStepLength={handleSetStepLength}
               onToggleStepReverb={handleToggleStepReverb}
               onToggleBarChord={handleToggleBarChord}
               onUpdateTrack={handleUpdateTrack}
+              onChangeNoteSpeed={handleUpdateNoteSpeed}
               onAutoFillTrack={handleAutoFillTrack}
               onClearTrack={handleClearTrack}
               onDuplicateFirstBars={handleDuplicateFirstBars}
@@ -745,7 +847,9 @@ export default function App() {
                   updatedAt: Date.now(),
                 }))
               }
-              onAuditionNotes={(inst, notes) => studioAudio.playLiveNotes(inst, notes)}
+              onAuditionNotes={(inst, notes, durationSec) =>
+                studioAudio.playLiveNotes(inst, notes, 0.88, durationSec)
+              }
             />
 
             <LivePlayDeck
@@ -754,7 +858,12 @@ export default function App() {
               scaleType={project.scaleType}
               chordProgressionId={project.chordProgressionId}
               trackTranspose={project.tracks[activeInstrument]?.transpose ?? 0}
+              bpm={project.bpm}
+              trackSpeedMultiplier={project.tracks[activeInstrument]?.speedMultiplier ?? 1}
+              trackNoteSpeeds={project.tracks[activeInstrument]?.noteSpeeds ?? {}}
+              trackSteps={project.tracks[activeInstrument]?.steps ?? {}}
               isRecording={isRecording}
+              onChangeNoteSpeed={handleUpdateNoteSpeed}
               onTriggerLiveNotes={handleTriggerLiveNotes}
             />
           </div>
@@ -789,7 +898,12 @@ export default function App() {
               scaleType={project.scaleType}
               chordProgressionId={project.chordProgressionId}
               trackTranspose={project.tracks[activeInstrument]?.transpose ?? 0}
+              bpm={project.bpm}
+              trackSpeedMultiplier={project.tracks[activeInstrument]?.speedMultiplier ?? 1}
+              trackNoteSpeeds={project.tracks[activeInstrument]?.noteSpeeds ?? {}}
+              trackSteps={project.tracks[activeInstrument]?.steps ?? {}}
               isRecording={isRecording}
+              onChangeNoteSpeed={handleUpdateNoteSpeed}
               onTriggerLiveNotes={handleTriggerLiveNotes}
             />
           </div>
@@ -866,6 +980,8 @@ export default function App() {
       <ExportModal
         isOpen={isExportOpen}
         project={project}
+        currentStep={currentStep}
+        backingBeatName={backingBeat?.name ?? null}
         onUpdateTitle={(title) => setProject((p) => ({ ...p, title, updatedAt: Date.now() }))}
         onSyncPlayState={setIsPlaying}
         onClose={() => setIsExportOpen(false)}

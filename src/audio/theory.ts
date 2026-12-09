@@ -97,7 +97,7 @@ export const INSTRUMENTS: Record<InstrumentId, InstrumentMeta> = {
     id: 'drums',
     nameKm: 'ស្គរ',
     nameEn: 'Drums',
-    descriptionKm: 'ឈុតស្គរគ្រប់សំឡេង Kick, Snare, Hi-Hat និងស្គរដៃ',
+    descriptionKm: 'ឈុតស្គរស្តង់ដារ: ស្គរធំ (Kick), ស្គរអន្ទាក់ (Snare), ស្គរតូចធំ (Tom-toms), Hi-Hat, Crash & Ride Cymbal',
     accentHex: '#EF4444',
     defaultOctave: 2,
     variants: [
@@ -186,11 +186,71 @@ export const INSTRUMENTS: Record<InstrumentId, InstrumentMeta> = {
   },
 };
 
-export const DRUM_LANES: Array<{ midi: number; labelKm: string; labelEn: string }> = [
-  { midi: 42, labelKm: 'ឈិង / Hi-Hat', labelEn: 'Hi-Hat' },
-  { midi: 39, labelKm: 'ទះដៃ / Perc', labelEn: 'Clap / Perc' },
-  { midi: 38, labelKm: 'ស្គរតូច (Snare)', labelEn: 'Snare' },
-  { midi: 36, labelKm: 'ស្គរធំ (Kick)', labelEn: 'Kick' },
+export interface DrumLaneDef {
+  midi: number;
+  labelKm: string;
+  labelEn: string;
+  categoryKm: string;
+  shortcutKey: string;
+}
+
+export const DRUM_LANES: DrumLaneDef[] = [
+  {
+    midi: 36,
+    labelKm: '១. ស្គរធំ (Bass Drum / Kick)',
+    labelEn: 'Bass Drum / Kick',
+    categoryKm: '១. ស្គរធំ (Bass Drum / Kick)',
+    shortcutKey: 'Z',
+  },
+  {
+    midi: 38,
+    labelKm: '២. ស្គរអន្ទាក់ (Snare Drum)',
+    labelEn: 'Snare Drum',
+    categoryKm: '២. ស្គរអន្ទាក់ (Snare Drum)',
+    shortcutKey: 'X',
+  },
+  {
+    midi: 41,
+    labelKm: '៣. ស្គរតូចធំ · ស្គរទាប (Low Tom)',
+    labelEn: 'Low Tom',
+    categoryKm: '៣. ស្គរតូចធំ (Tom-toms)',
+    shortcutKey: 'C',
+  },
+  {
+    midi: 45,
+    labelKm: '៣. ស្គរតូចធំ · ស្គរកណ្តាល (Mid Tom)',
+    labelEn: 'Mid Tom',
+    categoryKm: '៣. ស្គរតូចធំ (Tom-toms)',
+    shortcutKey: 'V',
+  },
+  {
+    midi: 48,
+    labelKm: '៣. ស្គរតូចធំ · ស្គរតូច (High Tom)',
+    labelEn: 'High Tom',
+    categoryKm: '៣. ស្គរតូចធំ (Tom-toms)',
+    shortcutKey: 'B',
+  },
+  {
+    midi: 42,
+    labelKm: '៤. ឈឹង · Hi-Hat',
+    labelEn: 'Hi-Hat',
+    categoryKm: '៤. ឈឹង និងស៊ីមបាល់ (Cymbals)',
+    shortcutKey: 'N',
+  },
+  {
+    midi: 49,
+    labelKm: '៤. ស៊ីមបាល់ · Crash Cymbal',
+    labelEn: 'Crash Cymbal',
+    categoryKm: '៤. ឈឹង និងស៊ីមបាល់ (Cymbals)',
+    shortcutKey: 'M',
+  },
+  {
+    midi: 51,
+    labelKm: '៤. ស៊ីមបាល់ · Ride Cymbal',
+    labelEn: 'Ride Cymbal',
+    categoryKm: '៤. ឈឹង និងស៊ីមបាល់ (Cymbals)',
+    shortcutKey: ',',
+  },
 ];
 
 export function midiToFreq(midi: number): number {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   X,
   Download,
@@ -10,11 +10,14 @@ import {
   Square,
 } from 'lucide-react';
 import { studioAudio } from '../audio/AudioEngine';
+import { INSTRUMENT_ORDER } from '../audio/theory';
 import { SongProject } from '../types/music';
 
 interface ExportModalProps {
   isOpen: boolean;
   project: SongProject;
+  currentStep?: number;
+  backingBeatName?: string | null;
   onUpdateTitle: (title: string) => void;
   onSyncPlayState: (playing: boolean) => void;
   onClose: () => void;
@@ -29,12 +32,15 @@ function formatDuration(sec: number): string {
 export const ExportModal: React.FC<ExportModalProps> = ({
   isOpen,
   project,
+  currentStep = 0,
+  backingBeatName = null,
   onUpdateTitle,
   onSyncPlayState,
   onClose,
 }) => {
   const [exportTab, setExportTab] = useState<'offline' | 'live'>('offline');
   const [loopCount, setLoopCount] = useState<number>(4);
+  const [liveStopLoops, setLiveStopLoops] = useState<number | null>(null);
   const [isRendering, setIsRendering] = useState(false);
   const [progress, setProgress] = useState(0);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
@@ -47,11 +53,41 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [isCapturingLive, setIsCapturingLive] = useState(false);
   const [liveSeconds, setLiveSeconds] = useState(0);
 
+  const lastProjectUpdatedRef = useRef<number>(project.updatedAt);
+  const autoStopTimerRef = useRef<number | null>(null);
+  const audioUrlRef = useRef<string | null>(null);
+  audioUrlRef.current = audioUrl;
+
+  const clearPreviousResult = useCallback(() => {
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+      setAudioUrl(null);
+      setAudioBlob(null);
+    }
+    setShareStatus(null);
+    setErrorMsg(null);
+  }, []);
+
   useEffect(() => {
     return () => {
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current);
+      }
+      if (autoStopTimerRef.current !== null) {
+        window.clearTimeout(autoStopTimerRef.current);
+      }
     };
-  }, [audioUrl]);
+  }, []);
+
+  // Automatically invalidate stale exported audio whenever the user modifies the sequencer arrangement
+  useEffect(() => {
+    if (project.updatedAt !== lastProjectUpdatedRef.current) {
+      lastProjectUpdatedRef.current = project.updatedAt;
+      if (!isCapturingLive) {
+        clearPreviousResult();
+      }
+    }
+  }, [project.updatedAt, isCapturingLive, clearPreviousResult]);
 
   useEffect(() => {
     if (!isCapturingLive) return;
@@ -67,6 +103,69 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     setErrorMsg(null);
   }, [isOpen, loopCount]);
 
+  // Accurate summary of what has been built in the Sequencer (រៀបចំចង្វាក់)
+  const arrangementSummary = useMemo(() => {
+    const anySolo = INSTRUMENT_ORDER.some((id) => project.tracks[id]?.solo);
+    let activeTracks = 0;
+    let totalPlacedNotes = 0;
+    let customSpeedLanes = 0;
+    let stretchedNotes = 0;
+
+    INSTRUMENT_ORDER.forEach((id) => {
+      const track = project.tracks[id];
+      if (!track) return;
+      const audible = !track.muted && (!anySolo || track.solo);
+      const stepEntries = Object.entries(track.steps);
+      const trackHasNotes = stepEntries.some(
+        ([stepKey, notes]) => Number(stepKey) < project.stepCount && notes.length > 0
+      );
+      if (audible && trackHasNotes) {
+        activeTracks += 1;
+      }
+      if (audible) {
+        stepEntries.forEach(([stepKey, notes]) => {
+          if (Number(stepKey) < project.stepCount) {
+            totalPlacedNotes += notes.length;
+          }
+        });
+        customSpeedLanes += Object.keys(track.noteSpeeds ?? {}).length;
+        Object.entries(track.stepLengths ?? {}).forEach(([k, len]) => {
+          const stepNum = Number(k.split(':')[0]);
+          if (stepNum < project.stepCount && len > 1) {
+            stretchedNotes += 1;
+          }
+        });
+      }
+    });
+
+    return {
+      activeTracks,
+      totalPlacedNotes,
+      customSpeedLanes,
+      stretchedNotes,
+    };
+  }, [project]);
+
+  const handleStopLiveCapture = useCallback(async () => {
+    if (autoStopTimerRef.current !== null) {
+      window.clearTimeout(autoStopTimerRef.current);
+      autoStopTimerRef.current = null;
+    }
+    try {
+      const { blob, extension } = await studioAudio.stopLiveAudioCapture();
+      studioAudio.stop();
+      onSyncPlayState(false);
+      setIsCapturingLive(false);
+      const url = URL.createObjectURL(blob);
+      setFileExt(extension);
+      setAudioBlob(blob);
+      setAudioUrl(url);
+    } catch (err) {
+      setIsCapturingLive(false);
+      setErrorMsg(err instanceof Error ? err.message : 'មិនអាចបញ្ឈប់ការថតបានទេ។');
+    }
+  }, [onSyncPlayState]);
+
   if (!isOpen) return null;
 
   const stepDur = 60 / project.bpm / 4;
@@ -79,20 +178,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       .replace(/^_+|_+$/g, '') || 'pleng_studio_mix';
   const safeFileName = `${baseFileName}.${fileExt}`;
 
-  const clearPreviousResult = () => {
-    if (audioUrl) {
-      URL.revokeObjectURL(audioUrl);
-      setAudioUrl(null);
-      setAudioBlob(null);
-    }
-    setShareStatus(null);
-    setErrorMsg(null);
-  };
-
   const handleRenderOffline = async () => {
     setIsRendering(true);
     setProgress(5);
     clearPreviousResult();
+    studioAudio.setProject(project);
 
     try {
       const { blob } = await studioAudio.renderProjectToWav(project, loopCount, (pct) => {
@@ -113,35 +203,32 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }
   };
 
-  const handleStartLiveCapture = () => {
+  const handleStartLiveCapture = async () => {
     clearPreviousResult();
+    if (autoStopTimerRef.current !== null) {
+      window.clearTimeout(autoStopTimerRef.current);
+      autoStopTimerRef.current = null;
+    }
+
+    // Restart cleanly from Step 1 so live recording captures the exact arranged sequencer beat from the beginning
+    studioAudio.stop();
     studioAudio.setProject(project);
-    const ok = studioAudio.startLiveAudioCapture();
+    const ok = await studioAudio.startLiveAudioCapture();
     if (!ok) {
       setErrorMsg('កម្មវិធីរុករកនេះមិនគាំទ្រការថតសំឡេងផ្ទាល់ទេ សូមប្រើមុខងារ Render WAV។');
       return;
     }
-    if (!studioAudio.getIsPlaying()) {
-      studioAudio.start();
-      onSyncPlayState(true);
-    }
+
+    studioAudio.start(0);
+    onSyncPlayState(true);
     setLiveSeconds(0);
     setIsCapturingLive(true);
-  };
 
-  const handleStopLiveCapture = async () => {
-    try {
-      const { blob, extension } = await studioAudio.stopLiveAudioCapture();
-      studioAudio.stop();
-      onSyncPlayState(false);
-      setIsCapturingLive(false);
-      const url = URL.createObjectURL(blob);
-      setFileExt(extension);
-      setAudioBlob(blob);
-      setAudioUrl(url);
-    } catch (err) {
-      setIsCapturingLive(false);
-      setErrorMsg(err instanceof Error ? err.message : 'មិនអាចបញ្ឈប់ការថតបានទេ។');
+    if (liveStopLoops !== null && liveStopLoops >= 1) {
+      const targetMs = Math.round((oneLoopSec * liveStopLoops + 0.45) * 1000);
+      autoStopTimerRef.current = window.setTimeout(() => {
+        void handleStopLiveCapture();
+      }, targetMs);
     }
   };
 
@@ -168,6 +255,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     typeof navigator.share === 'function' &&
     typeof navigator.canShare === 'function';
 
+  const displayStep = (currentStep % project.stepCount) + 1;
+
   return (
     <div
       role="dialog"
@@ -179,10 +268,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 id="export-modal-title" className="text-lg font-semibold text-white">
-              បង្កើត និងទាញយកភ្លេងរយៈពេលវែង (Export)
+              ទាញយកភ្លេង & ថតផ្ទាល់តាមចង្វាក់ (Export)
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              បង្កើតឯកសារភ្លេងបានរយៈពេលវែងតាមចិត្ត ឬថតសំឡេងផ្ទាល់គ្មានដែនកំណត់
+              បម្លែង ឬថតផ្ទាល់តាមអ្វីដែលបានរៀបចំចង្វាក់ ល្បឿន ប្រវែងកាឡោន និងការ Mix ទាំងអស់
             </p>
           </div>
           <button
@@ -190,10 +279,59 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             disabled={isCapturingLive}
             onClick={onClose}
             aria-label="Close export modal"
-            className="min-w-[40px] min-h-[40px] rounded-lg bg-[#1E2230] hover:bg-[#272C3D] disabled:opacity-40 flex items-center justify-center text-slate-300"
+            className="min-w-[40px] min-h-[40px] rounded-lg bg-[#1E2230] hover:bg-[#272C3D] disabled:opacity-40 flex items-center justify-center text-slate-300 shrink-0"
           >
             <X className="w-5 h-5" />
           </button>
+        </div>
+
+        {/* Clean unboxed sequencer arrangement summary */}
+        <div className="pb-3 border-b border-white/[0.08] space-y-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-300 font-mono-tabular">
+            <span className="font-semibold text-amber-300">
+              {arrangementSummary.activeTracks} ឧបករណ៍សកម្ម
+            </span>
+            <span aria-hidden="true" className="text-slate-600">
+              ·
+            </span>
+            <span>{project.stepCount} Steps</span>
+            <span aria-hidden="true" className="text-slate-600">
+              ·
+            </span>
+            <span>{project.bpm} BPM</span>
+            <span aria-hidden="true" className="text-slate-600">
+              ·
+            </span>
+            <span>
+              {project.scaleRoot} {project.scaleType === 'major' ? 'Major' : 'Minor'}
+            </span>
+            <span aria-hidden="true" className="text-slate-600">
+              ·
+            </span>
+            <span>{arrangementSummary.totalPlacedNotes} ណោត</span>
+          </div>
+          {(arrangementSummary.customSpeedLanes > 0 ||
+            arrangementSummary.stretchedNotes > 0 ||
+            backingBeatName) && (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 font-mono-tabular">
+              {arrangementSummary.customSpeedLanes > 0 && (
+                <span>{arrangementSummary.customSpeedLanes} កាឡោនល្បឿនផ្ទាល់ខ្លួន</span>
+              )}
+              {arrangementSummary.customSpeedLanes > 0 && arrangementSummary.stretchedNotes > 0 && (
+                <span aria-hidden="true">·</span>
+              )}
+              {arrangementSummary.stretchedNotes > 0 && (
+                <span>{arrangementSummary.stretchedNotes} ណោតអូសវែង</span>
+              )}
+              {backingBeatName && (
+                <>
+                  {(arrangementSummary.customSpeedLanes > 0 ||
+                    arrangementSummary.stretchedNotes > 0) && <span aria-hidden="true">·</span>}
+                  <span className="truncate max-w-[240px]">Beat: {backingBeatName}</span>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Song Name */}
@@ -217,25 +355,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             type="button"
             disabled={isCapturingLive}
             onClick={() => setExportTab('offline')}
-            className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors ${
+            className={`min-h-[40px] px-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               exportTab === 'offline'
                 ? 'bg-amber-500 text-[#0D0F14]'
                 : 'text-slate-300 hover:text-white'
             }`}
           >
-            បម្លែង WAV ប្រវែងតាមចិត្ត
+            បម្លែង WAV តាមចង្វាក់
           </button>
           <button
             type="button"
             disabled={isRendering}
             onClick={() => setExportTab('live')}
-            className={`min-h-[40px] rounded-lg text-xs font-semibold transition-colors ${
+            className={`min-h-[40px] px-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               exportTab === 'live'
                 ? 'bg-amber-500 text-[#0D0F14]'
                 : 'text-slate-300 hover:text-white'
             }`}
           >
-            ថតផ្ទាល់គ្មានដែនកំណត់
+            ថតផ្ទាល់ (Live Capture)
           </button>
         </div>
 
@@ -269,7 +407,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                           : 'bg-[#0D0F14] border-white/[0.08] text-slate-300 hover:border-white/25'
                       }`}
                     >
-                      <div className="text-xs font-semibold">{count} ជុំ</div>
+                      <div className="text-xs font-semibold whitespace-nowrap">{count} ជុំ</div>
                       <div className="font-mono-tabular text-[10px] text-slate-400">
                         {formatDuration(sec)}
                       </div>
@@ -303,7 +441,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 type="button"
                 disabled={isRendering}
                 onClick={handleRenderOffline}
-                className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-[#0D0F14] font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
+                className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-[#0D0F14] font-semibold text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
               >
                 {isRendering ? (
                   <>
@@ -318,32 +456,76 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           </div>
         ) : (
           <div className="space-y-4">
-            <div className="p-4 rounded-xl bg-[#0D0F14] border border-white/[0.08] space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs text-slate-300">
-                  ថតរាល់ការចាក់ភ្លេង & ការលេង Mix ផ្ទាល់ដោយមិនកំណត់នាទី
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs text-slate-300 leading-relaxed">
+                  ចាប់ផ្តើមថតផ្ទាល់ពី Step 1 តាមចង្វាក់ដែលបានរៀបចំ រួមទាំងការលេងបន្ថែមផ្ទាល់
                 </span>
-                <span className="font-mono-tabular text-base font-semibold text-amber-400">
-                  {formatDuration(liveSeconds)}
-                </span>
+                <div className="text-right shrink-0">
+                  <div className="font-mono-tabular text-base font-semibold text-amber-400">
+                    {formatDuration(liveSeconds)}
+                  </div>
+                  {isCapturingLive && (
+                    <div className="font-mono-tabular text-[11px] text-slate-400">
+                      Step {String(displayStep).padStart(3, '0')}/{project.stepCount}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Optional Loop-Synced Auto-Stop Selector */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-slate-400">
+                  របៀបបញ្ឈប់ការថតផ្ទាល់:
+                </div>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {([null, 1, 2, 4, 8] as Array<number | null>).map((target) => {
+                    const active = liveStopLoops === target;
+                    const sec = target !== null ? Math.round(oneLoopSec * target) : 0;
+                    return (
+                      <button
+                        key={target === null ? 'manual' : target}
+                        type="button"
+                        disabled={isCapturingLive}
+                        onClick={() => setLiveStopLoops(target)}
+                        className={`min-h-[42px] px-1.5 py-1 rounded-lg border text-center transition-colors disabled:opacity-50 ${
+                          active
+                            ? 'bg-amber-500/20 border-amber-500 text-amber-200'
+                            : 'bg-[#0D0F14] border-white/[0.08] text-slate-300 hover:border-white/25'
+                        }`}
+                      >
+                        <div className="text-[11px] font-semibold whitespace-nowrap">
+                          {target === null ? 'ដោយដៃ' : `${target} ជុំ`}
+                        </div>
+                        <div className="font-mono-tabular text-[10px] text-slate-400">
+                          {target === null ? 'មិនកំណត់' : formatDuration(sec)}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               {!isCapturingLive ? (
                 <button
                   type="button"
                   onClick={handleStartLiveCapture}
-                  className="w-full min-h-[48px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
+                  className="w-full min-h-[48px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
                 >
-                  <Radio className="w-4 h-4" />
-                  <span>ចាប់ផ្តើមថតសំឡេងរយៈពេលវែង</span>
+                  <Radio className="w-4 h-4 shrink-0" />
+                  <span>
+                    {liveStopLoops !== null
+                      ? `ចាប់ផ្តើមថតផ្ទាល់ (${liveStopLoops} ជុំ · Step 1)`
+                      : 'ចាប់ផ្តើមថតផ្ទាល់ពី Step 1'}
+                  </span>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={handleStopLiveCapture}
-                  className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0D0F14] font-semibold text-sm flex items-center justify-center gap-2 transition-colors"
+                  className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0D0F14] font-semibold text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
                 >
-                  <Square className="w-4 h-4 fill-current" />
+                  <Square className="w-4 h-4 fill-current shrink-0" />
                   <span>បញ្ឈប់ការថត និងទទួលឯកសារ ({formatDuration(liveSeconds)})</span>
                 </button>
               )}
@@ -359,7 +541,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
         {/* Ready to Download & Save on Phone */}
         {audioUrl && audioBlob && (
-          <div className="space-y-4 pt-2 border-t border-white/[0.08]">
+          <div className="space-y-4 pt-3 border-t border-white/[0.08]">
             <div className="flex items-center gap-2 text-emerald-400 text-sm font-medium">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>
@@ -374,7 +556,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <a
                 href={audioUrl}
                 download={safeFileName}
-                className="min-h-[48px] px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0D0F14] font-semibold text-sm flex items-center justify-center gap-2 transition-colors text-center"
+                className="min-h-[48px] px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0D0F14] font-semibold text-sm flex items-center justify-center gap-2 transition-colors text-center whitespace-nowrap"
               >
                 <Download className="w-4 h-4 shrink-0" />
                 <span>ទាញយក .{fileExt.toUpperCase()}</span>
@@ -384,7 +566,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 <button
                   type="button"
                   onClick={handleMobileShare}
-                  className="min-h-[48px] px-4 py-2.5 rounded-xl bg-[#1F2433] hover:bg-[#282F42] border border-white/[0.1] text-white font-medium text-sm flex items-center justify-center gap-2 transition-colors"
+                  className="min-h-[48px] px-4 py-2.5 rounded-xl bg-[#1F2433] hover:bg-[#282F42] border border-white/[0.1] text-white font-medium text-sm flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
                 >
                   <Share2 className="w-4 h-4 shrink-0 text-amber-400" />
                   <span>រក្សាទុកលើទូរស័ព្ទ</span>

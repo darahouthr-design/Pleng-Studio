@@ -110,6 +110,7 @@ export function createBaseTracks(): Record<InstrumentId, TrackConfig> {
       muted: false,
       solo: false,
       speedMultiplier: 1,
+      noteSpeeds: {},
       transpose: 0,
       steps: {},
       stepReverbs: {},
@@ -132,11 +133,13 @@ export function hydrateProject(raw: Partial<SongProject>): SongProject {
           typeof existing.speedMultiplier === 'number'
             ? Math.max(0.25, Math.min(4, existing.speedMultiplier))
             : 1,
+        noteSpeeds: existing.noteSpeeds ?? {},
         transpose:
           typeof existing.transpose === 'number'
             ? Math.max(-12, Math.min(12, Math.round(existing.transpose)))
             : 0,
         steps: existing.steps ?? {},
+        stepLengths: existing.stepLengths ?? {},
         stepReverbs: existing.stepReverbs ?? {},
       };
     }
@@ -190,76 +193,102 @@ export function generateSmartTrackPattern(
         if (m8 === 0 || m32 === 10 || m32 === 26) hits.push(36);
         if (m8 === 4) hits.push(38);
         if (s % 2 === 0) hits.push(42);
+        if (m32 === 0) hits.push(49);
+        if (m16 === 6 || m16 === 14) hits.push(51);
+        if (m32 === 30) hits.push(45);
+        if (m32 === 31) hits.push(41);
       } else if (style === 'melodic') {
         if (m8 === 0 || m8 === 3 || m32 === 18) hits.push(36);
-        if (m8 === 4) hits.push(39);
+        if (m8 === 4) hits.push(38);
         if (s % 4 === 2) hits.push(42);
+        if (m32 === 0) hits.push(49);
+        if (m16 === 12) hits.push(51);
+        if (m32 === 29) hits.push(48);
+        if (m32 === 31) hits.push(41);
       } else if (style === 'remix_club' || style === 'remix_edm') {
-        // 4-on-the-floor punchy club kick + snare/clap + offbeat hats + bar-4 fill
+        // 4-on-the-floor punchy club kick + snare + hi-hat/ride + tom fills + crash
         if (s % 4 === 0) hits.push(36);
-        if (m8 === 4) hits.push(38, 39);
+        if (m8 === 4) hits.push(38);
         if (s % 4 === 2) hits.push(42);
+        if (m32 === 0) hits.push(49);
+        if (m16 === 0 || m16 === 8) hits.push(51);
         if (style === 'remix_edm' && m32 >= 28) {
-          hits.push(38);
+          hits.push(m32 === 28 ? 48 : m32 === 29 ? 45 : m32 === 30 ? 41 : 38);
           stepReverbs[s] = 0.55;
         }
         if (m32 === 12 || m32 === 28) {
           stepReverbs[s] = Math.max(stepReverbs[s] ?? 0, 0.55);
         }
       } else if (style === 'remix_vinahouse') {
-        // Heavy Bek Sloy / Asian club pounding kick every 4 steps + rolling snares
+        // Heavy Asian club pounding kick + snare/tom roll + crash/ride
         if (s % 4 === 0) hits.push(36);
-        if (m8 === 4) hits.push(39);
+        if (m8 === 4) hits.push(38);
         if (s % 2 === 1) hits.push(42);
-        if (m32 === 28 || m32 === 29 || m32 === 30 || m32 === 31) {
-          hits.push(38);
+        if (m32 === 0) hits.push(49);
+        if (m16 === 4 || m16 === 12) hits.push(51);
+        if (m32 >= 28) {
+          hits.push(m32 === 28 ? 48 : m32 === 29 ? 45 : m32 === 30 ? 41 : 38);
           stepReverbs[s] = 0.72;
         }
       } else if (style === 'remix_khmer') {
-        // Energetic Khmer Remix / Kontrem Club beat
+        // Energetic Khmer Remix / Kontrem Club beat with tom fills & cymbals
         if (s % 4 === 0 || m16 === 10) hits.push(36);
         if (m8 === 4 || m32 === 30) hits.push(38);
         if (s % 2 === 0) hits.push(42);
-        if (s % 4 === 2 || m16 === 7 || m16 === 15) {
-          hits.push(39);
+        if (m32 === 0) hits.push(49);
+        if (s % 4 === 2) hits.push(51);
+        if (m16 === 7) hits.push(48);
+        if (m16 === 15) {
+          hits.push(41);
           stepReverbs[s] = 0.48;
         }
       } else if (style === 'remix_trap') {
-        // Heavy 808 Trap half-time drums + rapid hi-hat rolls
+        // Heavy 808 Trap half-time drums + rapid hi-hat rolls + crash
         if (m16 === 0 || m16 === 6 || m16 === 10 || m32 === 27) hits.push(36);
+        if (m32 === 0) hits.push(49);
         if (m16 === 8) {
-          hits.push(38, 39);
+          hits.push(38);
           stepReverbs[s] = 0.65;
         }
         if (s % 2 === 0 || m16 === 11 || m16 === 13 || m16 === 14 || m16 === 15) {
           hits.push(42);
         }
+        if (m32 === 29) hits.push(45);
+        if (m32 === 31) hits.push(41);
       } else if (style === 'remix_reggaeton') {
         // Signature Dembow / Moombahton rhythm
         if (s % 4 === 0) hits.push(36);
         if (m8 === 3 || m8 === 6) hits.push(38);
+        if (m32 === 0) hits.push(49);
         if (m16 === 14) {
-          hits.push(39);
+          hits.push(45);
           stepReverbs[s] = 0.52;
         }
         if (s % 2 === 0) hits.push(42);
       } else if (style === 'remix_breakbeat') {
-        // Funky Breakbeat syncopated groove
+        // Funky Breakbeat syncopated groove with ride & tom fills
         if (m16 === 0 || m16 === 3 || m16 === 10 || m32 === 22) hits.push(36);
+        if (m32 === 0) hits.push(49);
         if (m16 === 4 || m16 === 12 || m32 === 30) {
           hits.push(38);
           if (m32 === 30) stepReverbs[s] = 0.55;
         }
         if (s % 2 === 0) hits.push(42);
-        if (m16 === 7 || m16 === 15) hits.push(39);
+        if (m16 === 2 || m16 === 10) hits.push(51);
+        if (m16 === 7) hits.push(48);
+        if (m16 === 15) hits.push(41);
       } else {
         // Default groove
         if (s % 4 === 0 || m32 === 10 || m32 === 26) hits.push(36);
         if (m8 === 4) hits.push(38);
         if (s % 2 === 0) hits.push(42);
-        if (m32 === 12 || m32 === 28) {
-          hits.push(39);
-          stepReverbs[s] = 0.65;
+        if (m32 === 0) hits.push(49);
+        if (m16 === 6 || m16 === 14) hits.push(51);
+        if (m32 === 29) hits.push(48);
+        if (m32 === 30) hits.push(45);
+        if (m32 === 31) {
+          hits.push(41);
+          stepReverbs[s] = 0.55;
         }
       }
 

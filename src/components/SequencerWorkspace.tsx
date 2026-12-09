@@ -37,24 +37,104 @@ interface SequencerWorkspaceProps {
   activeInstrument: InstrumentId;
   currentStep: number;
   trackSteps?: Record<InstrumentId, number>;
+  laneSteps?: Record<string, number>;
   isPlaying: boolean;
   onSelectInstrument: (id: InstrumentId) => void;
   onToggleStepNote: (instrument: InstrumentId, step: number, midi: number) => void;
   onToggleStepNotesGroup: (instrument: InstrumentId, step: number, notes: number[]) => void;
+  onSetStepLength: (instrument: InstrumentId, step: number, midi: number, span: number) => void;
   onToggleStepReverb: (instrument: InstrumentId, step: number) => void;
   onToggleBarChord: (instrument: InstrumentId, barIndex: number, chordNotes: number[]) => void;
   onUpdateTrack: (instrument: InstrumentId, patch: Partial<TrackConfig>) => void;
+  onChangeNoteSpeed: (instrument: InstrumentId, midi: number, speed: number | null) => void;
   onAutoFillTrack: (instrument: InstrumentId) => void;
   onClearTrack: (instrument: InstrumentId) => void;
   onDuplicateFirstBars: () => void;
   onResetTrackSpeeds?: () => void;
   onChangeStepCount: (count: number) => void;
-  onAuditionNotes: (instrument: InstrumentId, notes: number[]) => void;
+  onAuditionNotes: (instrument: InstrumentId, notes: number[], durationSec?: number) => void;
 }
 
 const STEP_PRESETS = [16, 32, 64, 128, 256, 500];
 const TRACK_SPEED_PRESETS = [0.5, 0.75, 1, 1.5, 2];
+const LANE_SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const STEP_LENGTH_PRESETS = [1, 2, 4, 6, 8, 12, 16];
 const PAGE_SIZE = 32;
+
+interface DragStretchState {
+  instrument: InstrumentId;
+  midi: number;
+  startStep: number;
+  downStep: number;
+  initialSpan: number;
+  currentSpan: number;
+  pointerButton: number;
+  moved: boolean;
+}
+
+interface CellStretchInfo {
+  isCovered: boolean;
+  isStart: boolean;
+  isEnd: boolean;
+  originStep: number;
+  span: number;
+}
+
+function getCellStretchInfo(
+  id: InstrumentId,
+  midi: number,
+  s: number,
+  track: TrackConfig,
+  dragStretch: DragStretchState | null
+): CellStretchInfo {
+  if (
+    dragStretch &&
+    dragStretch.instrument === id &&
+    dragStretch.midi === midi &&
+    s >= dragStretch.startStep &&
+    s <= dragStretch.startStep + dragStretch.currentSpan - 1
+  ) {
+    return {
+      isCovered: true,
+      isStart: s === dragStretch.startStep,
+      isEnd: s === dragStretch.startStep + dragStretch.currentSpan - 1,
+      originStep: dragStretch.startStep,
+      span: dragStretch.currentSpan,
+    };
+  }
+
+  for (let orig = s; orig >= Math.max(0, s - 63); orig--) {
+    if (
+      dragStretch &&
+      dragStretch.instrument === id &&
+      dragStretch.midi === midi &&
+      orig === dragStretch.startStep
+    ) {
+      continue;
+    }
+    if (track.steps[orig]?.includes(midi)) {
+      const origSpan = Math.max(1, track.stepLengths?.[`${orig}:${midi}`] ?? 1);
+      if (orig + origSpan - 1 >= s) {
+        return {
+          isCovered: true,
+          isStart: orig === s,
+          isEnd: s === orig + origSpan - 1,
+          originStep: orig,
+          span: origSpan,
+        };
+      }
+      break;
+    }
+  }
+
+  return {
+    isCovered: false,
+    isStart: false,
+    isEnd: false,
+    originStep: s,
+    span: 1,
+  };
+}
 
 function buildTrackKeyList(
   id: InstrumentId,
@@ -81,13 +161,16 @@ export const SequencerWorkspace: React.FC<SequencerWorkspaceProps> = ({
   activeInstrument,
   currentStep,
   trackSteps,
+  laneSteps,
   isPlaying,
   onSelectInstrument,
   onToggleStepNote,
   onToggleStepNotesGroup,
+  onSetStepLength,
   onToggleStepReverb,
   onToggleBarChord,
   onUpdateTrack,
+  onChangeNoteSpeed,
   onAutoFillTrack,
   onClearTrack,
   onDuplicateFirstBars,
@@ -95,7 +178,14 @@ export const SequencerWorkspace: React.FC<SequencerWorkspaceProps> = ({
   onChangeStepCount,
   onAuditionNotes,
 }) => {
-  const [editMode, setEditMode] = useState<'notes' | 'reverb'>('notes');
+  const [editMode, setEditMode] = useState<'notes' | 'reverb' | 'speed'>('notes');
+  const [editingSpeedLane, setEditingSpeedLane] = useState<{
+    id: InstrumentId;
+    midi: number;
+    step?: number;
+  } | null>(null);
+  const [dragStretch, setDragStretch] = useState<DragStretchState | null>(null);
+  const suppressClickRef = React.useRef(false);
   const [stackMode, setStackMode] = useState<KeyStackMode>('single');
   const [keySelectMode, setKeySelectMode] = useState<KeySelectMode>('filter_key');
   const [filterRootOverride, setFilterRootOverride] = useState<number | null>(null);
@@ -150,6 +240,108 @@ export const SequencerWorkspace: React.FC<SequencerWorkspaceProps> = ({
   const stepDurationSec = 60 / project.bpm / 4;
   const totalLoopSec = Math.round(project.stepCount * stepDurationSec);
 
+  // Live horizontal stretching across cells via right-click or right-corner drag
+  useEffect(() => {
+    if (!dragStretch) return;
+
+    const handlePointerMove = (ev: PointerEvent) => {
+      const selector = `[data-step-row="${dragStretch.instrument}:${dragStretch.midi}"]`;
+      const rowEl = document.querySelector(selector) as HTMLElement | null;
+      if (!rowEl || visibleSteps.length === 0) return;
+
+      const rect = rowEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
+
+      const ratio = Math.max(0, Math.min(0.9999, (ev.clientX - rect.left) / rect.width));
+      const idx = Math.min(visibleSteps.length - 1, Math.floor(ratio * visibleSteps.length));
+      const hoveredStep = visibleSteps[idx];
+      const maxAllow = Math.max(1, project.stepCount - dragStretch.startStep);
+      const nextSpan = Math.max(
+        1,
+        Math.min(64, maxAllow, hoveredStep - dragStretch.startStep + 1)
+      );
+
+      setDragStretch((prev) => {
+        if (!prev) return null;
+        if (prev.currentSpan === nextSpan && prev.moved) return prev;
+        return {
+          ...prev,
+          currentSpan: nextSpan,
+          moved: prev.moved || nextSpan !== prev.initialSpan || hoveredStep !== prev.downStep,
+        };
+      });
+    };
+
+    const handlePointerUp = () => {
+      onSetStepLength(
+        dragStretch.instrument,
+        dragStretch.startStep,
+        dragStretch.midi,
+        dragStretch.currentSpan
+      );
+
+      const track = project.tracks[dragStretch.instrument];
+      const laneSpeed =
+        track?.noteSpeeds?.[dragStretch.midi] ?? track?.speedMultiplier ?? 1;
+      const laneStepDur = 60 / project.bpm / 4 / Math.max(0.25, laneSpeed);
+      onAuditionNotes(
+        dragStretch.instrument,
+        [dragStretch.midi],
+        laneStepDur * dragStretch.currentSpan
+      );
+
+      if (!dragStretch.moved && dragStretch.pointerButton === 2) {
+        setEditingSpeedLane({
+          id: dragStretch.instrument,
+          midi: dragStretch.midi,
+          step: dragStretch.startStep,
+        });
+      }
+
+      if (dragStretch.pointerButton === 0) {
+        suppressClickRef.current = true;
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 60);
+      }
+
+      setDragStretch(null);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, [dragStretch, visibleSteps, project, onSetStepLength, onAuditionNotes]);
+
+  const startStretchDrag = (
+    instrument: InstrumentId,
+    midi: number,
+    downStep: number,
+    originStep: number,
+    initialSpan: number,
+    pointerButton: number,
+    createIfEmpty: boolean
+  ) => {
+    if (createIfEmpty) {
+      onSetStepLength(instrument, originStep, midi, initialSpan);
+    }
+    setDragStretch({
+      instrument,
+      midi,
+      startStep: originStep,
+      downStep,
+      initialSpan,
+      currentSpan: initialSpan,
+      pointerButton,
+      moved: false,
+    });
+  };
+
   const toggleExpand = (id: InstrumentId) => {
     setExpandedTracks((prev) => ({ ...prev, [id]: !prev[id] }));
     onSelectInstrument(id);
@@ -173,7 +365,7 @@ export const SequencerWorkspace: React.FC<SequencerWorkspaceProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Edit Mode Switch: Notes vs Step Reverb */}
+            {/* Edit Mode Switch: Notes vs Step Reverb vs Per-Lane Speed */}
             <div className="flex items-center gap-1 p-1 bg-[#0D0F14] border border-white/[0.08] rounded-lg shrink-0">
               <button
                 type="button"
@@ -198,6 +390,18 @@ export const SequencerWorkspace: React.FC<SequencerWorkspaceProps> = ({
               >
                 <Waves className="w-3.5 h-3.5" />
                 <span>រីវើប Step (Reverb)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditMode('speed')}
+                className={`min-h-[36px] px-3 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  editMode === 'speed'
+                    ? 'bg-emerald-500 text-[#0D0F14] font-semibold'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <Gauge className="w-3.5 h-3.5" />
+                <span>ល្បឿនកាឡោន (Speed)</span>
               </button>
             </div>
 
@@ -245,7 +449,9 @@ export const SequencerWorkspace: React.FC<SequencerWorkspaceProps> = ({
 
             {onResetTrackSpeeds &&
               INSTRUMENT_ORDER.some(
-                (inst) => Math.abs((project.tracks[inst]?.speedMultiplier ?? 1) - 1) > 0.01
+                (inst) =>
+                  Math.abs((project.tracks[inst]?.speedMultiplier ?? 1) - 1) > 0.01 ||
+                  Object.keys(project.tracks[inst]?.noteSpeeds ?? {}).length > 0
               ) && (
                 <button
                   type="button"
@@ -387,9 +593,19 @@ export const SequencerWorkspace: React.FC<SequencerWorkspaceProps> = ({
             </div>
           </div>
 
+          {editMode === 'notes' && (
+            <p className="text-xs text-slate-400">
+              ខ្លិចម៉ៅស្តាំ ឬអូសជ្រុងកាឡោនទៅស្តាំ ដើម្បីអូសសំឡេងឱ្យលឺវែងតាមប្រវែងកាឡោន
+            </p>
+          )}
           {editMode === 'reverb' && (
             <p className="text-xs text-sky-300">
               ចុចលើ Step ណាមួយដើម្បីបើក/បន្ថែមកម្រិតរីវើប (0% · 50% · 90%) លើ Step នោះ
+            </p>
+          )}
+          {editMode === 'speed' && (
+            <p className="text-xs text-emerald-300">
+              ចុចលើកាឡោន ឬចំណុចណាមួយ (ឧ. ១. ស្គរធំ ឬ ណោតនីមួយៗ) ដើម្បីកំណត់ល្បឿនសំឡេងចំណុចនោះតែម្តង
             </p>
           )}
         </div>
@@ -1010,67 +1226,305 @@ export const SequencerWorkspace: React.FC<SequencerWorkspaceProps> = ({
 
                       {id === 'drums' ? (
                         <div className="space-y-1">
-                          {DRUM_LANES.map((lane) => (
-                            <div
-                              key={lane.midi}
-                              className="grid grid-cols-[310px_1fr] items-center"
-                            >
-                              <div className="px-4 border-r border-white/[0.06]">
-                                <button
-                                  type="button"
-                                  onClick={() => onAuditionNotes('drums', [lane.midi])}
-                                  className="w-full text-left px-2.5 py-1.5 rounded bg-[#161A25] hover:bg-[#1E2433] text-xs font-medium text-slate-200 transition-colors"
-                                >
-                                  {lane.labelKm}
-                                </button>
-                              </div>
-                              <div className="px-3">
-                                <div
-                                  className="grid gap-1"
-                                  style={{
-                                    gridTemplateColumns: `repeat(${visibleSteps.length}, minmax(0, 1fr))`,
-                                  }}
-                                >
-                                  {visibleSteps.map((s) => {
-                                    const active = track.steps[s]?.includes(lane.midi) ?? false;
-                                    const stepRev = track.stepReverbs?.[s] ?? 0;
-                                    const isPlayhead = isPlaying && trackPlayhead === s;
-                                    const isBeatGroup = Math.floor(s / 4) % 2 === 0;
-                                    return (
-                                      <button
-                                        key={s}
-                                        type="button"
-                                        aria-label={`${lane.labelEn} step ${s + 1}`}
-                                        onClick={() => {
-                                          if (editMode === 'reverb') {
-                                            onToggleStepReverb('drums', s);
-                                          } else {
-                                            onToggleStepNote('drums', s, lane.midi);
-                                            if (!active) onAuditionNotes('drums', [lane.midi]);
-                                          }
-                                        }}
-                                        className={`h-7 rounded relative overflow-hidden border transition-transform active:scale-95 ${
-                                          active
-                                            ? 'border-white/40'
-                                            : isBeatGroup
-                                            ? 'bg-[#171B26] border-white/[0.05] hover:bg-[#222838]'
-                                            : 'bg-[#11141C] border-white/[0.04] hover:bg-[#1A1E2B]'
-                                        } ${isPlayhead ? 'ring-2 ring-amber-400' : ''}`}
-                                        style={active ? { backgroundColor: meta.accentHex } : undefined}
-                                      >
-                                        {stepRev > 0 && (
-                                          <span
-                                            className="absolute bottom-0 left-0 right-0 h-1 bg-sky-400"
-                                            aria-hidden="true"
-                                          />
-                                        )}
-                                      </button>
-                                    );
-                                  })}
+                          {DRUM_LANES.map((lane) => {
+                            const customSpeed = track.noteSpeeds?.[lane.midi];
+                            const laneSpeed = customSpeed ?? trackSpeed;
+                            const hasCustomSpeed = customSpeed !== undefined;
+                            const isEditingSpeed =
+                              editingSpeedLane?.id === 'drums' &&
+                              editingSpeedLane?.midi === lane.midi;
+                            const lanePlayhead =
+                              laneSteps?.[`drums:${lane.midi}`] ?? trackPlayhead;
+                            const editStep =
+                              editingSpeedLane?.id === 'drums' &&
+                              editingSpeedLane?.midi === lane.midi
+                                ? editingSpeedLane.step
+                                : undefined;
+                            const resolvedEditStep =
+                              editStep ??
+                              visibleSteps.find((st) => track.steps[st]?.includes(lane.midi));
+                            const editStepSpan =
+                              resolvedEditStep !== undefined
+                                ? Math.max(
+                                    1,
+                                    track.stepLengths?.[`${resolvedEditStep}:${lane.midi}`] ?? 1
+                                  )
+                                : 1;
+
+                            return (
+                              <div key={lane.midi} className="space-y-1">
+                                <div className="grid grid-cols-[310px_1fr] items-center">
+                                  <div className="px-3 border-r border-white/[0.06] flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onAuditionNotes('drums', [lane.midi]);
+                                        if (editMode === 'speed') {
+                                          setEditingSpeedLane((prev) =>
+                                            prev?.id === 'drums' && prev?.midi === lane.midi
+                                              ? null
+                                              : { id: 'drums', midi: lane.midi }
+                                          );
+                                        }
+                                      }}
+                                      className={`flex-1 min-w-0 text-left px-2.5 py-1.5 rounded text-xs font-medium flex items-center justify-between gap-2 transition-colors ${
+                                        isEditingSpeed
+                                          ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/40'
+                                          : 'bg-[#161A25] hover:bg-[#1E2433] text-slate-200'
+                                      }`}
+                                    >
+                                      <span className="truncate">{lane.labelKm}</span>
+                                      <span className="font-mono-tabular text-[10px] text-slate-400 shrink-0">
+                                        [{lane.shortcutKey}]
+                                      </span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onAuditionNotes('drums', [lane.midi]);
+                                        setEditingSpeedLane((prev) =>
+                                          prev?.id === 'drums' && prev?.midi === lane.midi
+                                            ? null
+                                            : { id: 'drums', midi: lane.midi }
+                                        );
+                                      }}
+                                      title={`កំណត់ល្បឿន & ប្រវែងសំឡេង: ${lane.labelKm}`}
+                                      className={`h-7 px-2 rounded font-mono-tabular text-[10px] font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+                                        isEditingSpeed
+                                          ? 'bg-emerald-500 text-[#0D0F14] border-emerald-400'
+                                          : hasCustomSpeed
+                                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/50 hover:bg-amber-500/30'
+                                          : 'bg-[#161A25] text-slate-400 border-white/[0.07] hover:text-white hover:border-white/25'
+                                      }`}
+                                    >
+                                      {Number(laneSpeed.toFixed(2))}x
+                                    </button>
+                                  </div>
+                                  <div className="px-3">
+                                    <div
+                                      data-step-row={`drums:${lane.midi}`}
+                                      className="grid gap-1 select-none"
+                                      style={{
+                                        gridTemplateColumns: `repeat(${visibleSteps.length}, minmax(0, 1fr))`,
+                                      }}
+                                    >
+                                      {visibleSteps.map((s) => {
+                                        const active = track.steps[s]?.includes(lane.midi) ?? false;
+                                        const stretch = getCellStretchInfo(
+                                          'drums',
+                                          lane.midi,
+                                          s,
+                                          track,
+                                          dragStretch
+                                        );
+                                        const stepRev = track.stepReverbs?.[s] ?? 0;
+                                        const isPlayhead = isPlaying && lanePlayhead === s;
+                                        const isBeatGroup = Math.floor(s / 4) % 2 === 0;
+                                        const roundClass = !stretch.isCovered
+                                          ? 'rounded'
+                                          : stretch.isStart && stretch.isEnd
+                                          ? 'rounded'
+                                          : stretch.isStart
+                                          ? 'rounded-l rounded-r-none border-r-0 w-[calc(100%+4px)] z-10'
+                                          : stretch.isEnd
+                                          ? 'rounded-r rounded-l-none border-l-0'
+                                          : 'rounded-none border-x-0 w-[calc(100%+4px)] z-10';
+
+                                        return (
+                                          <button
+                                            key={s}
+                                            type="button"
+                                            aria-label={`${lane.labelEn} step ${s + 1}`}
+                                            onContextMenu={(e) => e.preventDefault()}
+                                            onPointerDown={(e) => {
+                                              if (e.button === 2) {
+                                                e.preventDefault();
+                                                startStretchDrag(
+                                                  'drums',
+                                                  lane.midi,
+                                                  s,
+                                                  stretch.isCovered ? stretch.originStep : s,
+                                                  stretch.isCovered
+                                                    ? Math.max(1, s - stretch.originStep + 1)
+                                                    : 1,
+                                                  2,
+                                                  !stretch.isCovered
+                                                );
+                                              }
+                                            }}
+                                            onClick={() => {
+                                              if (suppressClickRef.current) return;
+                                              if (editMode === 'speed') {
+                                                onAuditionNotes('drums', [lane.midi]);
+                                                setEditingSpeedLane((prev) =>
+                                                  prev?.id === 'drums' && prev?.midi === lane.midi
+                                                    ? null
+                                                    : { id: 'drums', midi: lane.midi, step: s }
+                                                );
+                                              } else if (editMode === 'reverb') {
+                                                onToggleStepReverb('drums', s);
+                                              } else if (stretch.isCovered && !stretch.isStart) {
+                                                onSetStepLength(
+                                                  'drums',
+                                                  stretch.originStep,
+                                                  lane.midi,
+                                                  Math.max(1, s - stretch.originStep + 1)
+                                                );
+                                              } else {
+                                                onToggleStepNote('drums', s, lane.midi);
+                                                if (!active) onAuditionNotes('drums', [lane.midi]);
+                                              }
+                                            }}
+                                            title={
+                                              stretch.isCovered && stretch.span > 1
+                                                ? `${lane.labelKm} · អូសវែង ${stretch.span} Steps (ខ្លិចម៉ៅស្តាំ ឬអូសជ្រុងកាឡោន)`
+                                                : `ខ្លិចឆ្វេងដាក់ណោត · ខ្លិចម៉ៅស្តាំអូសកាឡោនវែង`
+                                            }
+                                            className={`h-7 ${roundClass} relative border transition-transform active:scale-95 ${
+                                              stretch.isCovered
+                                                ? 'border-white/40'
+                                                : isBeatGroup
+                                                ? 'bg-[#171B26] border-white/[0.05] hover:bg-[#222838]'
+                                                : 'bg-[#11141C] border-white/[0.04] hover:bg-[#1A1E2B]'
+                                            } ${isPlayhead ? 'ring-2 ring-amber-400 z-20' : ''}`}
+                                            style={
+                                              stretch.isCovered
+                                                ? {
+                                                    backgroundColor: meta.accentHex,
+                                                    opacity: stretch.isStart ? 1 : 0.84,
+                                                  }
+                                                : undefined
+                                            }
+                                          >
+                                            {stretch.isCovered && stretch.isStart && stretch.span > 1 && (
+                                              <span className="font-mono-tabular text-[9px] font-bold text-white drop-shadow pointer-events-none">
+                                                {stretch.span}
+                                              </span>
+                                            )}
+                                            {stretch.isCovered && stretch.isEnd && (
+                                              <span
+                                                onPointerDown={(e) => {
+                                                  if (e.button === 0 || e.button === 2) {
+                                                    e.preventDefault();
+                                                    e.stopPropagation();
+                                                    startStretchDrag(
+                                                      'drums',
+                                                      lane.midi,
+                                                      s,
+                                                      stretch.originStep,
+                                                      stretch.span,
+                                                      e.button,
+                                                      false
+                                                    );
+                                                  }
+                                                }}
+                                                title="អូសជ្រុងកាឡោនទៅស្តាំដើម្បីអូសសំឡេងឱ្យវែង"
+                                                className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize flex items-center justify-center bg-black/20 hover:bg-white/40 transition-colors rounded-r"
+                                              >
+                                                <span className="w-[2px] h-3 rounded-full bg-white/85" />
+                                              </span>
+                                            )}
+                                            {stepRev > 0 && (
+                                              <span
+                                                className="absolute bottom-0 left-0 right-0 h-1 bg-sky-400"
+                                                aria-hidden="true"
+                                              />
+                                            )}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
                                 </div>
+
+                                {isEditingSpeed && (
+                                  <div className="mx-3 px-3 py-2 rounded-lg bg-[#141925] border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2.5">
+                                    <div className="flex items-center gap-2 text-xs">
+                                      <Gauge className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                      <span className="font-semibold text-white">{lane.labelKm}</span>
+                                      <span className="font-mono-tabular text-emerald-300 font-semibold">
+                                        {Number(laneSpeed.toFixed(2))}x ({Math.round(project.bpm * laneSpeed)} BPM)
+                                      </span>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {resolvedEditStep !== undefined && (
+                                        <div className="flex items-center gap-1 pr-2 mr-1 border-r border-white/[0.1]">
+                                          <span className="text-[11px] text-amber-300">អូសវែង:</span>
+                                          {STEP_LENGTH_PRESETS.map((len) => (
+                                            <button
+                                              key={len}
+                                              type="button"
+                                              onClick={() => {
+                                                onSetStepLength('drums', resolvedEditStep, lane.midi, len);
+                                                onAuditionNotes(
+                                                  'drums',
+                                                  [lane.midi],
+                                                  (60 / project.bpm / 4 / Math.max(0.25, laneSpeed)) * len
+                                                );
+                                              }}
+                                              className={`h-6 px-1.5 rounded font-mono-tabular text-[11px] transition-colors ${
+                                                editStepSpan === len
+                                                  ? 'bg-amber-500 text-[#0D0F14] font-bold'
+                                                  : 'bg-[#0D0F14] text-slate-300 hover:text-white border border-white/[0.08]'
+                                              }`}
+                                            >
+                                              {len}
+                                            </button>
+                                          ))}
+                                        </div>
+                                      )}
+                                      {LANE_SPEED_PRESETS.map((spd) => {
+                                        const activeSpd = Math.abs(laneSpeed - spd) < 0.02;
+                                        return (
+                                          <button
+                                            key={spd}
+                                            type="button"
+                                            onClick={() => onChangeNoteSpeed('drums', lane.midi, spd)}
+                                            className={`h-6 px-2 rounded font-mono-tabular text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                                              activeSpd
+                                                ? 'bg-emerald-500 text-[#0D0F14] font-bold'
+                                                : 'bg-[#0D0F14] text-slate-300 hover:text-white border border-white/[0.08]'
+                                            }`}
+                                          >
+                                            {spd}x
+                                          </button>
+                                        );
+                                      })}
+                                      <input
+                                        type="range"
+                                        min={0.25}
+                                        max={2.5}
+                                        step={0.05}
+                                        value={laneSpeed}
+                                        onChange={(e) =>
+                                          onChangeNoteSpeed('drums', lane.midi, Number(e.target.value))
+                                        }
+                                        aria-label={`ល្បឿន ${lane.labelKm}`}
+                                        className="studio-slider w-24 mx-1"
+                                      />
+                                      {hasCustomSpeed && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onChangeNoteSpeed('drums', lane.midi, null)}
+                                          className="h-6 px-2 rounded bg-[#0D0F14] hover:bg-white/10 border border-white/[0.1] text-[11px] text-slate-300 whitespace-nowrap shrink-0"
+                                        >
+                                          តាមជួរ ({Number(trackSpeed.toFixed(2))}x)
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingSpeedLane(null)}
+                                        className="h-6 px-2 rounded bg-[#0D0F14] hover:bg-white/10 border border-white/[0.08] text-[11px] text-slate-400 hover:text-white whitespace-nowrap shrink-0"
+                                      >
+                                        បិទ
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       ) : (
                         <div className="space-y-1 max-h-[360px] overflow-y-auto pr-0.5">
@@ -1080,97 +1534,328 @@ export const SequencerWorkspace: React.FC<SequencerWorkspaceProps> = ({
                             const isSharp = [1, 3, 6, 8, 10].includes(semitone);
                             const isRootKey =
                               semitone === ((activeFilterRoot + trackTranspose + 12) % 12);
+                            const customSpeed = track.noteSpeeds?.[midi];
+                            const laneSpeed = customSpeed ?? trackSpeed;
+                            const hasCustomSpeed = customSpeed !== undefined;
+                            const isEditingSpeed =
+                              editingSpeedLane?.id === id && editingSpeedLane?.midi === midi;
+                            const lanePlayhead =
+                              laneSteps?.[`${id}:${midi}`] ?? trackPlayhead;
+                            const editStep =
+                              editingSpeedLane?.id === id && editingSpeedLane?.midi === midi
+                                ? editingSpeedLane.step
+                                : undefined;
+                            const resolvedEditStep =
+                              editStep ??
+                              visibleSteps.find((st) => track.steps[st]?.includes(midi));
+                            const editStepSpan =
+                              resolvedEditStep !== undefined
+                                ? Math.max(
+                                    1,
+                                    track.stepLengths?.[`${resolvedEditStep}:${midi}`] ?? 1
+                                  )
+                                : 1;
+
                             return (
-                              <div key={midi} className="grid grid-cols-[310px_1fr] items-center">
-                                <div className="px-4 border-r border-white/[0.06]">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const notesToPlay = getStackedNotesForKey(
-                                        midi,
-                                        stackMode,
-                                        activeFilterRoot,
-                                        activeFilterScale
-                                      );
-                                      onAuditionNotes(id, notesToPlay);
-                                    }}
-                                    className={`w-full text-left px-2.5 py-1 rounded flex items-center justify-between text-xs font-medium transition-colors ${
-                                      isRootKey
-                                        ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30'
-                                        : isSharp
-                                        ? 'bg-[#0B0D12] hover:bg-[#161A25] text-slate-400 border border-white/[0.04]'
-                                        : 'bg-[#161A25] hover:bg-[#1E2433] text-slate-200'
-                                    }`}
-                                  >
-                                    <span>
-                                      {noteName}
-                                      {isRootKey ? ' · Key គោល' : ''}
-                                    </span>
-                                    <span className="font-mono-tabular text-[10px] text-slate-500">
-                                      {stackMode === 'single' ? `MIDI ${midi + trackTranspose}` : stackMode}
-                                    </span>
-                                  </button>
-                                </div>
-                                <div className="px-3">
-                                  <div
-                                    className="grid gap-1"
-                                    style={{
-                                      gridTemplateColumns: `repeat(${visibleSteps.length}, minmax(0, 1fr))`,
-                                    }}
-                                  >
-                                    {visibleSteps.map((s) => {
-                                      const active = track.steps[s]?.includes(midi) ?? false;
-                                      const stackedCount = track.steps[s]?.length ?? 0;
-                                      const stepRev = track.stepReverbs?.[s] ?? 0;
-                                      const isPlayhead = isPlaying && trackPlayhead === s;
-                                      const isBeatGroup = Math.floor(s / 4) % 2 === 0;
-                                      return (
-                                        <button
-                                          key={s}
-                                          type="button"
-                                          aria-label={`${meta.nameEn} ${noteName} step ${s + 1}`}
-                                          onClick={() => {
-                                            if (editMode === 'reverb') {
-                                              onToggleStepReverb(id, s);
-                                            } else if (stackMode === 'single') {
-                                              onToggleStepNote(id, s, midi);
-                                              if (!active) onAuditionNotes(id, [midi]);
-                                            } else {
-                                              const stacked = getStackedNotesForKey(
-                                                midi,
-                                                stackMode,
-                                                activeFilterRoot,
-                                                activeFilterScale
-                                              );
-                                              onToggleStepNotesGroup(id, s, stacked);
-                                              onAuditionNotes(id, stacked);
+                              <div key={midi} className="space-y-1">
+                                <div className="grid grid-cols-[310px_1fr] items-center">
+                                  <div className="px-3 border-r border-white/[0.06] flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const notesToPlay = getStackedNotesForKey(
+                                          midi,
+                                          stackMode,
+                                          activeFilterRoot,
+                                          activeFilterScale
+                                        );
+                                        onAuditionNotes(id, notesToPlay);
+                                        if (editMode === 'speed') {
+                                          setEditingSpeedLane((prev) =>
+                                            prev?.id === id && prev?.midi === midi
+                                              ? null
+                                              : { id, midi }
+                                          );
+                                        }
+                                      }}
+                                      className={`flex-1 min-w-0 text-left px-2.5 py-1 rounded flex items-center justify-between text-xs font-medium transition-colors ${
+                                        isEditingSpeed
+                                          ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/40'
+                                          : isRootKey
+                                          ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30'
+                                          : isSharp
+                                          ? 'bg-[#0B0D12] hover:bg-[#161A25] text-slate-400 border border-white/[0.04]'
+                                          : 'bg-[#161A25] hover:bg-[#1E2433] text-slate-200'
+                                      }`}
+                                    >
+                                      <span className="truncate">
+                                        {noteName}
+                                        {isRootKey ? ' · Key គោល' : ''}
+                                      </span>
+                                      <span className="font-mono-tabular text-[10px] text-slate-500 shrink-0 ml-1">
+                                        {stackMode === 'single' ? `MIDI ${midi + trackTranspose}` : stackMode}
+                                      </span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        onAuditionNotes(id, [midi]);
+                                        setEditingSpeedLane((prev) =>
+                                          prev?.id === id && prev?.midi === midi
+                                            ? null
+                                            : { id, midi }
+                                        );
+                                      }}
+                                      title={`កំណត់ល្បឿន & ប្រវែងសំឡេង: ${meta.nameKm} ${noteName}`}
+                                      className={`h-6 px-2 rounded font-mono-tabular text-[10px] font-semibold border transition-colors whitespace-nowrap shrink-0 ${
+                                        isEditingSpeed
+                                          ? 'bg-emerald-500 text-[#0D0F14] border-emerald-400'
+                                          : hasCustomSpeed
+                                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/50 hover:bg-amber-500/30'
+                                          : 'bg-[#161A25] text-slate-400 border-white/[0.07] hover:text-white hover:border-white/25'
+                                      }`}
+                                    >
+                                      {Number(laneSpeed.toFixed(2))}x
+                                    </button>
+                                  </div>
+                                  <div className="px-3">
+                                    <div
+                                      data-step-row={`${id}:${midi}`}
+                                      className="grid gap-1 select-none"
+                                      style={{
+                                        gridTemplateColumns: `repeat(${visibleSteps.length}, minmax(0, 1fr))`,
+                                      }}
+                                    >
+                                      {visibleSteps.map((s) => {
+                                        const active = track.steps[s]?.includes(midi) ?? false;
+                                        const stretch = getCellStretchInfo(
+                                          id,
+                                          midi,
+                                          s,
+                                          track,
+                                          dragStretch
+                                        );
+                                        const stackedCount = track.steps[s]?.length ?? 0;
+                                        const stepRev = track.stepReverbs?.[s] ?? 0;
+                                        const isPlayhead = isPlaying && lanePlayhead === s;
+                                        const isBeatGroup = Math.floor(s / 4) % 2 === 0;
+                                        const roundClass = !stretch.isCovered
+                                          ? 'rounded'
+                                          : stretch.isStart && stretch.isEnd
+                                          ? 'rounded'
+                                          : stretch.isStart
+                                          ? 'rounded-l rounded-r-none border-r-0 w-[calc(100%+4px)] z-10'
+                                          : stretch.isEnd
+                                          ? 'rounded-r rounded-l-none border-l-0'
+                                          : 'rounded-none border-x-0 w-[calc(100%+4px)] z-10';
+
+                                        return (
+                                          <button
+                                            key={s}
+                                            type="button"
+                                            aria-label={`${meta.nameEn} ${noteName} step ${s + 1}`}
+                                            onContextMenu={(e) => e.preventDefault()}
+                                            onPointerDown={(e) => {
+                                              if (e.button === 2) {
+                                                e.preventDefault();
+                                                startStretchDrag(
+                                                  id,
+                                                  midi,
+                                                  s,
+                                                  stretch.isCovered ? stretch.originStep : s,
+                                                  stretch.isCovered
+                                                    ? Math.max(1, s - stretch.originStep + 1)
+                                                    : 1,
+                                                  2,
+                                                  !stretch.isCovered
+                                                );
+                                              }
+                                            }}
+                                            onClick={() => {
+                                              if (suppressClickRef.current) return;
+                                              if (editMode === 'speed') {
+                                                onAuditionNotes(id, [midi]);
+                                                setEditingSpeedLane((prev) =>
+                                                  prev?.id === id && prev?.midi === midi
+                                                    ? null
+                                                    : { id, midi, step: s }
+                                                );
+                                              } else if (editMode === 'reverb') {
+                                                onToggleStepReverb(id, s);
+                                              } else if (stretch.isCovered && !stretch.isStart) {
+                                                onSetStepLength(
+                                                  id,
+                                                  stretch.originStep,
+                                                  midi,
+                                                  Math.max(1, s - stretch.originStep + 1)
+                                                );
+                                              } else if (stackMode === 'single') {
+                                                onToggleStepNote(id, s, midi);
+                                                if (!active) onAuditionNotes(id, [midi]);
+                                              } else {
+                                                const stacked = getStackedNotesForKey(
+                                                  midi,
+                                                  stackMode,
+                                                  activeFilterRoot,
+                                                  activeFilterScale
+                                                );
+                                                onToggleStepNotesGroup(id, s, stacked);
+                                                onAuditionNotes(id, stacked);
+                                              }
+                                            }}
+                                            title={
+                                              editMode === 'speed'
+                                                ? `ចុចដើម្បីកំណត់ល្បឿន ${meta.nameKm} ${noteName}`
+                                                : stretch.isCovered && stretch.span > 1
+                                                ? `${noteName} · អូសវែង ${stretch.span} Steps (ខ្លិចម៉ៅស្តាំ ឬអូសជ្រុងកាឡោន)`
+                                                : stackedCount > 1
+                                                ? `Step ${s + 1}: ជាន់ ${stackedCount} Key`
+                                                : `Step ${s + 1}: ${noteName} (ខ្លិចម៉ៅស្តាំអូសកាឡោនវែង)`
                                             }
-                                          }}
-                                          title={
-                                            stackedCount > 1
-                                              ? `Step ${s + 1}: ជាន់ ${stackedCount} Key`
-                                              : `Step ${s + 1}: ${noteName}`
-                                          }
-                                          className={`h-6 rounded relative overflow-hidden border transition-transform active:scale-95 ${
-                                            active
-                                              ? 'border-white/40'
-                                              : isBeatGroup
-                                              ? 'bg-[#171B26] border-white/[0.05] hover:bg-[#222838]'
-                                              : 'bg-[#11141C] border-white/[0.04] hover:bg-[#1A1E2B]'
-                                          } ${isPlayhead ? 'ring-2 ring-amber-400' : ''}`}
-                                          style={active ? { backgroundColor: meta.accentHex } : undefined}
-                                        >
-                                          {stepRev > 0 && (
-                                            <span
-                                              className="absolute bottom-0 left-0 right-0 h-1 bg-sky-400"
-                                              aria-hidden="true"
-                                            />
-                                          )}
-                                        </button>
-                                      );
-                                    })}
+                                            className={`h-6 ${roundClass} relative border transition-transform active:scale-95 ${
+                                              stretch.isCovered
+                                                ? 'border-white/40'
+                                                : isBeatGroup
+                                                ? 'bg-[#171B26] border-white/[0.05] hover:bg-[#222838]'
+                                                : 'bg-[#11141C] border-white/[0.04] hover:bg-[#1A1E2B]'
+                                            } ${isPlayhead ? 'ring-2 ring-amber-400 z-20' : ''}`}
+                                            style={
+                                              stretch.isCovered
+                                                ? {
+                                                    backgroundColor: meta.accentHex,
+                                                    opacity: stretch.isStart ? 1 : 0.84,
+                                                  }
+                                                : undefined
+                                            }
+                                          >
+                                            {stretch.isCovered && stretch.isStart && stretch.span > 1 && (
+                                              <span className="font-mono-tabular text-[9px] font-bold text-white drop-shadow pointer-events-none">
+                                                {stretch.span}
+                                              </span>
+                                            )}
+                                            {stretch.isCovered && stretch.isEnd && (
+                                              <span
+                                                onPointerDown={(e) => {
+                                                  if (e.button === 0 || e.button === 2) {
+                                                    e.preventDefault();
+                                                    e.stopPropagation();
+                                                    startStretchDrag(
+                                                      id,
+                                                      midi,
+                                                      s,
+                                                      stretch.originStep,
+                                                      stretch.span,
+                                                      e.button,
+                                                      false
+                                                    );
+                                                  }
+                                                }}
+                                                title="អូសជ្រុងកាឡោនទៅស្តាំដើម្បីអូសសំឡេងឱ្យវែង"
+                                                className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize flex items-center justify-center bg-black/20 hover:bg-white/40 transition-colors rounded-r"
+                                              >
+                                                <span className="w-[2px] h-2.5 rounded-full bg-white/85" />
+                                              </span>
+                                            )}
+                                            {stepRev > 0 && (
+                                              <span
+                                                className="absolute bottom-0 left-0 right-0 h-1 bg-sky-400"
+                                                aria-hidden="true"
+                                              />
+                                            )}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
                                   </div>
                                 </div>
+
+                                {isEditingSpeed && (
+                                  <div className="mx-3 px-3 py-2 rounded-lg bg-[#141925] border border-emerald-500/40 flex flex-wrap items-center justify-between gap-2.5">
+                                    <div className="flex items-center gap-2 text-xs">
+                                      <Gauge className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                      <span className="font-semibold text-white">
+                                        {meta.nameKm} · {noteName}
+                                      </span>
+                                      <span className="font-mono-tabular text-emerald-300 font-semibold">
+                                        {Number(laneSpeed.toFixed(2))}x ({Math.round(project.bpm * laneSpeed)} BPM)
+                                      </span>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {resolvedEditStep !== undefined && (
+                                        <div className="flex items-center gap-1 pr-2 mr-1 border-r border-white/[0.1]">
+                                          <span className="text-[11px] text-amber-300">អូសវែង:</span>
+                                          {STEP_LENGTH_PRESETS.map((len) => (
+                                            <button
+                                              key={len}
+                                              type="button"
+                                              onClick={() => {
+                                                onSetStepLength(id, resolvedEditStep, midi, len);
+                                                onAuditionNotes(
+                                                  id,
+                                                  [midi],
+                                                  (60 / project.bpm / 4 / Math.max(0.25, laneSpeed)) * len
+                                                );
+                                              }}
+                                              className={`h-6 px-1.5 rounded font-mono-tabular text-[11px] transition-colors ${
+                                                editStepSpan === len
+                                                  ? 'bg-amber-500 text-[#0D0F14] font-bold'
+                                                  : 'bg-[#0D0F14] text-slate-300 hover:text-white border border-white/[0.08]'
+                                              }`}
+                                            >
+                                              {len}
+                                            </button>
+                                          ))}
+                                        </div>
+                                      )}
+                                      {LANE_SPEED_PRESETS.map((spd) => {
+                                        const activeSpd = Math.abs(laneSpeed - spd) < 0.02;
+                                        return (
+                                          <button
+                                            key={spd}
+                                            type="button"
+                                            onClick={() => onChangeNoteSpeed(id, midi, spd)}
+                                            className={`h-6 px-2 rounded font-mono-tabular text-[11px] transition-colors whitespace-nowrap shrink-0 ${
+                                              activeSpd
+                                                ? 'bg-emerald-500 text-[#0D0F14] font-bold'
+                                                : 'bg-[#0D0F14] text-slate-300 hover:text-white border border-white/[0.08]'
+                                            }`}
+                                          >
+                                            {spd}x
+                                          </button>
+                                        );
+                                      })}
+                                      <input
+                                        type="range"
+                                        min={0.25}
+                                        max={2.5}
+                                        step={0.05}
+                                        value={laneSpeed}
+                                        onChange={(e) =>
+                                          onChangeNoteSpeed(id, midi, Number(e.target.value))
+                                        }
+                                        aria-label={`ល្បឿន ${meta.nameKm} ${noteName}`}
+                                        className="studio-slider w-24 mx-1"
+                                      />
+                                      {hasCustomSpeed && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onChangeNoteSpeed(id, midi, null)}
+                                          className="h-6 px-2 rounded bg-[#0D0F14] hover:bg-white/10 border border-white/[0.1] text-[11px] text-slate-300 whitespace-nowrap shrink-0"
+                                        >
+                                          តាមជួរ ({Number(trackSpeed.toFixed(2))}x)
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingSpeedLane(null)}
+                                        className="h-6 px-2 rounded bg-[#0D0F14] hover:bg-white/10 border border-white/[0.08] text-[11px] text-slate-400 hover:text-white whitespace-nowrap shrink-0"
+                                      >
+                                        បិទ
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             );
                           })}

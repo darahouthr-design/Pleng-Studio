@@ -110,7 +110,7 @@ export function triggerInstrumentVoice(params: VoiceTriggerParams): void {
 
   switch (instrument) {
     case 'drums':
-      triggerDrum(ctx, destination, midi, time, vel, variant);
+      triggerDrum(ctx, destination, midi, time, vel, variant, duration);
       break;
     case 'bass':
       triggerBass(ctx, destination, midi, time, duration, vel, variant);
@@ -139,10 +139,12 @@ function triggerDrum(
   midi: number,
   time: number,
   vel: number,
-  variant: string
+  variant: string,
+  duration = 0.35
 ): void {
   const isLofi = variant === 'lofi';
   const isKhmer = variant === 'khmer_perc';
+  const extraStretch = Math.max(0, Math.min(6, duration - 0.35));
 
   if (midi === 36) {
     // KICK
@@ -154,7 +156,8 @@ function triggerDrum(
     osc.frequency.setValueAtTime(startFreq, time);
     osc.frequency.exponentialRampToValueAtTime(endFreq, time + 0.075);
 
-    const dur = isLofi ? 0.28 : 0.34;
+    const baseDur = isLofi ? 0.28 : 0.34;
+    const dur = Math.min(3.8, baseDur + extraStretch * 0.85);
     gain.gain.setValueAtTime(0.001, time);
     gain.gain.linearRampToValueAtTime(vel * 0.95, time + 0.004);
     gain.gain.exponentialRampToValueAtTime(0.001, time + dur);
@@ -182,8 +185,9 @@ function triggerDrum(
 
   if (midi === 38) {
     // SNARE / SKOR BODY
+    const noiseDur = Math.min(2.8, (isLofi ? 0.16 : 0.21) + extraStretch * 0.72);
     const noise = ctx.createBufferSource();
-    noise.buffer = createNoiseBuffer(ctx, 0.24);
+    noise.buffer = createNoiseBuffer(ctx, noiseDur + 0.05);
 
     const filter = ctx.createBiquadFilter();
     filter.type = isLofi ? 'bandpass' : 'highpass';
@@ -192,8 +196,9 @@ function triggerDrum(
 
     const noiseGain = ctx.createGain();
     noiseGain.gain.setValueAtTime(vel * (isKhmer ? 0.32 : 0.58), time);
-    noiseGain.gain.exponentialRampToValueAtTime(0.001, time + (isLofi ? 0.16 : 0.21));
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, time + noiseDur);
 
+    const bodyDur = Math.min(2.2, (isKhmer ? 0.19 : 0.13) + extraStretch * 0.55);
     const bodyOsc = ctx.createOscillator();
     bodyOsc.type = 'triangle';
     bodyOsc.frequency.setValueAtTime(isKhmer ? 255 : 195, time);
@@ -201,7 +206,7 @@ function triggerDrum(
 
     const bodyGain = ctx.createGain();
     bodyGain.gain.setValueAtTime(vel * (isKhmer ? 0.65 : 0.45), time);
-    bodyGain.gain.exponentialRampToValueAtTime(0.001, time + (isKhmer ? 0.19 : 0.13));
+    bodyGain.gain.exponentialRampToValueAtTime(0.001, time + bodyDur);
 
     noise.connect(filter);
     filter.connect(noiseGain);
@@ -211,16 +216,61 @@ function triggerDrum(
     bodyGain.connect(dest);
 
     noise.start(time);
-    noise.stop(time + 0.24);
+    noise.stop(time + noiseDur + 0.03);
     bodyOsc.start(time);
-    bodyOsc.stop(time + 0.22);
+    bodyOsc.stop(time + bodyDur + 0.03);
+    return;
+  }
+
+  if (midi === 41 || midi === 45 || midi === 48) {
+    // TOM-TOMS (41: Low Tom, 45: Mid Tom, 48: High Tom)
+    const baseMap: Record<number, { start: number; end: number; dur: number }> = {
+      41: { start: isKhmer ? 128 : 112, end: isKhmer ? 72 : 56, dur: 0.34 },
+      45: { start: isKhmer ? 175 : 158, end: isKhmer ? 105 : 86, dur: 0.28 },
+      48: { start: isKhmer ? 235 : 215, end: isKhmer ? 142 : 118, dur: 0.24 },
+    };
+    const cfg = baseMap[midi];
+    const tomDur = Math.min(3.2, cfg.dur + extraStretch * 0.8);
+
+    const bodyOsc = ctx.createOscillator();
+    bodyOsc.type = 'sine';
+    bodyOsc.frequency.setValueAtTime(isLofi ? cfg.start * 0.88 : cfg.start, time);
+    bodyOsc.frequency.exponentialRampToValueAtTime(
+      isLofi ? cfg.end * 0.88 : cfg.end,
+      time + 0.085
+    );
+
+    const overOsc = ctx.createOscillator();
+    overOsc.type = 'triangle';
+    overOsc.frequency.setValueAtTime(cfg.start * 1.45, time);
+    overOsc.frequency.exponentialRampToValueAtTime(cfg.end * 1.25, time + 0.04);
+
+    const bodyGain = ctx.createGain();
+    bodyGain.gain.setValueAtTime(0.001, time);
+    bodyGain.gain.linearRampToValueAtTime(vel * 0.82, time + 0.004);
+    bodyGain.gain.exponentialRampToValueAtTime(0.001, time + tomDur);
+
+    const overGain = ctx.createGain();
+    overGain.gain.setValueAtTime(vel * 0.24, time);
+    overGain.gain.exponentialRampToValueAtTime(0.001, time + 0.045);
+
+    bodyOsc.connect(bodyGain);
+    overOsc.connect(overGain);
+    bodyGain.connect(dest);
+    overGain.connect(dest);
+
+    bodyOsc.start(time);
+    overOsc.start(time);
+    bodyOsc.stop(time + tomDur + 0.03);
+    overOsc.stop(time + 0.06);
     return;
   }
 
   if (midi === 42) {
-    // HI-HAT / CHING
+    // HI-HAT / CHING (stretches into Open Hi-Hat shimmer when cell is dragged long)
+    const hatDur = Math.min(2.6, (isLofi ? 0.055 : 0.075) + extraStretch * 0.85);
     if (isKhmer) {
-      // Resonant metallic Ching bell shimmer
+      const chingDur = Math.min(2.6, 0.18 + extraStretch * 0.85);
       const freqs = [2480, 3760, 5210];
       freqs.forEach((f, idx) => {
         const osc = ctx.createOscillator();
@@ -228,17 +278,17 @@ function triggerDrum(
         osc.type = 'sine';
         osc.frequency.setValueAtTime(f, time);
         g.gain.setValueAtTime(vel * (0.14 / (idx + 1)), time);
-        g.gain.exponentialRampToValueAtTime(0.0008, time + 0.18);
+        g.gain.exponentialRampToValueAtTime(0.0008, time + chingDur);
         osc.connect(g);
         g.connect(dest);
         osc.start(time);
-        osc.stop(time + 0.2);
+        osc.stop(time + chingDur + 0.03);
       });
       return;
     }
 
     const noise = ctx.createBufferSource();
-    noise.buffer = createNoiseBuffer(ctx, 0.09);
+    noise.buffer = createNoiseBuffer(ctx, hatDur + 0.04);
 
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
@@ -246,18 +296,99 @@ function triggerDrum(
 
     const g = ctx.createGain();
     g.gain.setValueAtTime(vel * 0.34, time);
-    g.gain.exponentialRampToValueAtTime(0.001, time + (isLofi ? 0.055 : 0.075));
+    g.gain.exponentialRampToValueAtTime(0.001, time + hatDur);
 
     noise.connect(hp);
     hp.connect(g);
     g.connect(dest);
 
     noise.start(time);
-    noise.stop(time + 0.09);
+    noise.stop(time + hatDur + 0.03);
     return;
   }
 
-  // CLAP / HAND PERC (midi === 39)
+  if (midi === 49) {
+    // CRASH CYMBAL
+    const dur = Math.min(6.0, (isLofi ? 0.95 : 1.25) + extraStretch * 0.95);
+    const noise = ctx.createBufferSource();
+    noise.buffer = createNoiseBuffer(ctx, dur);
+
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(isLofi ? 4800 : 6200, time);
+    bp.Q.value = 0.65;
+
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(3400, time);
+
+    const noiseGain = ctx.createGain();
+    noiseGain.gain.setValueAtTime(0.001, time);
+    noiseGain.gain.linearRampToValueAtTime(vel * 0.48, time + 0.008);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, time + dur);
+
+    noise.connect(bp);
+    bp.connect(hp);
+    hp.connect(noiseGain);
+    noiseGain.connect(dest);
+    noise.start(time);
+    noise.stop(time + dur + 0.03);
+
+    // Metallic inharmonic shimmer partials
+    const ratios = [310, 462, 688, 945, 1340, 1890];
+    ratios.forEach((f) => {
+      const osc = ctx.createOscillator();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(f * (isKhmer ? 1.12 : 1), time);
+      const mh = ctx.createBiquadFilter();
+      mh.type = 'highpass';
+      mh.frequency.value = 4200;
+      const mg = ctx.createGain();
+      mg.gain.setValueAtTime(vel * 0.032, time);
+      mg.gain.exponentialRampToValueAtTime(0.0005, time + dur * 0.72);
+      osc.connect(mh);
+      mh.connect(mg);
+      mg.connect(dest);
+      osc.start(time);
+      osc.stop(time + dur * 0.75);
+    });
+    return;
+  }
+
+  if (midi === 51) {
+    // RIDE CYMBAL (defined stick ping + glassy shimmer tail)
+    const dur = Math.min(5.5, (isLofi ? 0.65 : 0.85) + extraStretch * 0.9);
+    const pingFreqs = [2850, 4120, 5680];
+    pingFreqs.forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      osc.type = idx === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(f, time);
+      const pg = ctx.createGain();
+      pg.gain.setValueAtTime(vel * (idx === 0 ? 0.16 : 0.08), time);
+      pg.gain.exponentialRampToValueAtTime(0.0006, time + (idx === 0 ? Math.min(1.5, 0.28 + extraStretch * 0.4) : dur));
+      osc.connect(pg);
+      pg.connect(dest);
+      osc.start(time);
+      osc.stop(time + dur + 0.03);
+    });
+
+    const noise = ctx.createBufferSource();
+    noise.buffer = createNoiseBuffer(ctx, dur);
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(6400, time);
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(vel * 0.22, time);
+    ng.gain.exponentialRampToValueAtTime(0.0008, time + dur * 0.85);
+    noise.connect(hp);
+    hp.connect(ng);
+    ng.connect(dest);
+    noise.start(time);
+    noise.stop(time + dur);
+    return;
+  }
+
+  // CLAP / HAND PERC (legacy midi === 39)
   if (isKhmer) {
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
@@ -307,7 +438,7 @@ function triggerBass(
   variant: string
 ): void {
   const freq = midiToFreq(midi);
-  const dur = Math.max(0.18, Math.min(duration, 1.2));
+  const dur = Math.max(0.18, Math.min(duration * 1.1, 8.0));
 
   const subOsc = ctx.createOscillator();
   const bodyOsc = ctx.createOscillator();
@@ -375,7 +506,7 @@ function triggerSubBass(
 ): void {
   // Keep Sub Bass deeply anchored in 28Hz - 98Hz chest-thump range
   const freq = midiToFreq(Math.min(midi, 46));
-  const dur = Math.max(0.32, Math.min(duration * 1.45, 1.8));
+  const dur = Math.max(0.32, Math.min(duration * 1.2, 8.0));
 
   const lp = ctx.createBiquadFilter();
   lp.type = 'lowpass';
@@ -465,9 +596,14 @@ function triggerGuitar(
   );
 
   const gain = ctx.createGain();
-  const playDur = Math.max(0.45, Math.min(duration * 1.45, 1.75));
+  const playDur = Math.max(0.45, Math.min(duration * 1.25, 6.0));
+  if (playDur > wave.length / ctx.sampleRate) {
+    src.loop = true;
+    src.loopStart = Math.min(0.45, (wave.length / ctx.sampleRate) * 0.25);
+    src.loopEnd = Math.min(1.45, (wave.length / ctx.sampleRate) * 0.8);
+  }
   gain.gain.setValueAtTime(vel * 0.62, time);
-  gain.gain.setValueAtTime(vel * 0.56, time + Math.max(0.05, playDur - 0.14));
+  gain.gain.setValueAtTime(vel * 0.56, time + Math.max(0.05, playDur - 0.18));
   gain.gain.exponentialRampToValueAtTime(0.001, time + playDur);
 
   src.connect(bodyPeak);
@@ -489,7 +625,7 @@ function triggerPiano(
   variant: string
 ): void {
   const freq = midiToFreq(midi);
-  const dur = Math.max(0.32, Math.min(duration * 1.35, 1.6));
+  const dur = Math.max(0.32, Math.min(duration * 1.2, 8.0));
 
   if (variant === 'electric') {
     // Rhodes FM electric piano
@@ -595,7 +731,7 @@ function triggerStrings(
   variant: string
 ): void {
   const freq = midiToFreq(midi);
-  const dur = Math.max(0.55, Math.min(duration * 1.6, 2.4));
+  const dur = Math.max(0.55, Math.min(duration * 1.25, 10.0));
   const detunes = [-11, -3.5, 3.5, 11];
 
   const filter = ctx.createBiquadFilter();
@@ -640,7 +776,7 @@ function triggerLead(
 
   if (variant === 'marimba') {
     // Warm Roneat / Marimba bamboo mallet
-    const dur = Math.max(0.28, Math.min(duration * 1.1, 0.85));
+    const dur = Math.max(0.28, Math.min(duration * 1.05, 4.5));
     const fund = ctx.createOscillator();
     const over = ctx.createOscillator();
     const overGain = ctx.createGain();
@@ -656,6 +792,7 @@ function triggerLead(
 
     gain.gain.setValueAtTime(0.001, time);
     gain.gain.linearRampToValueAtTime(vel * 0.56, time + 0.004);
+    gain.gain.setValueAtTime(vel * 0.42, time + Math.max(0.06, dur - 0.14));
     gain.gain.exponentialRampToValueAtTime(0.001, time + dur);
 
     over.connect(overGain);
@@ -671,7 +808,7 @@ function triggerLead(
   }
 
   if (variant === 'flute') {
-    const dur = Math.max(0.25, Math.min(duration * 1.2, 1.3));
+    const dur = Math.max(0.25, Math.min(duration * 1.15, 8.0));
     const osc = ctx.createOscillator();
     const lfo = ctx.createOscillator();
     const lfoGain = ctx.createGain();
@@ -694,7 +831,7 @@ function triggerLead(
 
     gain.gain.setValueAtTime(0.001, time);
     gain.gain.linearRampToValueAtTime(vel * 0.36, time + 0.06);
-    gain.gain.setValueAtTime(vel * 0.32, time + Math.max(0.08, dur - 0.08));
+    gain.gain.setValueAtTime(vel * 0.32, time + Math.max(0.08, dur - 0.1));
     gain.gain.exponentialRampToValueAtTime(0.001, time + dur);
 
     osc.connect(filter);
@@ -708,8 +845,8 @@ function triggerLead(
     return;
   }
 
-  // Modern synth pluck
-  const dur = Math.max(0.22, Math.min(duration, 0.75));
+  // Modern synth pluck / sustained synth lead
+  const dur = Math.max(0.22, Math.min(duration * 1.08, 8.0));
   const osc1 = ctx.createOscillator();
   const osc2 = ctx.createOscillator();
   const filter = ctx.createBiquadFilter();
@@ -724,13 +861,16 @@ function triggerLead(
   filter.type = 'lowpass';
   filter.Q.value = 2.0;
   filter.frequency.setValueAtTime(3800, time);
-  filter.frequency.exponentialRampToValueAtTime(480, time + 0.18);
+  filter.frequency.exponentialRampToValueAtTime(480, time + Math.min(0.45, dur * 0.6));
 
   const g2 = ctx.createGain();
   g2.gain.value = 0.25;
 
   gain.gain.setValueAtTime(0.001, time);
   gain.gain.linearRampToValueAtTime(vel * 0.38, time + 0.004);
+  if (dur > 0.45) {
+    gain.gain.setValueAtTime(vel * 0.31, time + Math.max(0.05, dur - 0.12));
+  }
   gain.gain.exponentialRampToValueAtTime(0.001, time + dur);
 
   osc1.connect(filter);

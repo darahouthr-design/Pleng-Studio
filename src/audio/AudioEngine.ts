@@ -116,6 +116,9 @@ export class StudioAudioEngine {
 
   private onStepCallback: ((step: number) => void) | null = null;
   private onTrackStepsCallback: ((steps: Record<InstrumentId, number>) => void) | null = null;
+  private onLaneStepsCallback: ((steps: Record<string, number>) => void) | null = null;
+  private laneSchedulers = new Map<string, { nextTime: number; stepIndex: number }>();
+  private liveLaneSteps: Record<string, number> = {};
   private trackActivity: Record<InstrumentId, number> = {
     drums: 0,
     bass: 0,
@@ -293,8 +296,18 @@ export class StudioAudioEngine {
     this.onTrackStepsCallback = cb;
   }
 
+  public setLaneStepsListener(
+    cb: ((steps: Record<string, number>) => void) | null
+  ): void {
+    this.onLaneStepsCallback = cb;
+  }
+
   public getTrackCurrentStep(id: InstrumentId): number {
     return this.liveTrackSteps[id] ?? this.currentStep;
+  }
+
+  public getLaneCurrentStep(id: InstrumentId, midi: number): number {
+    return this.liveLaneSteps[`${id}:${midi}`] ?? this.getTrackCurrentStep(id);
   }
 
   public async decodeAudioBlob(blob: Blob): Promise<AudioBuffer> {
@@ -358,6 +371,9 @@ export class StudioAudioEngine {
     this.currentStep = initialStep;
     this.nextNoteTime = ctx.currentTime + 0.04;
 
+    this.laneSchedulers.clear();
+    this.liveLaneSteps = {};
+
     INSTRUMENT_ORDER.forEach((id) => {
       this.nextTrackTime[id] = this.nextNoteTime;
       this.trackStepIndex[id] = initialStep;
@@ -381,6 +397,8 @@ export class StudioAudioEngine {
       this.schedulerTimer = null;
     }
     this.currentStep = 0;
+    this.laneSchedulers.clear();
+    this.liveLaneSteps = {};
     INSTRUMENT_ORDER.forEach((id) => {
       this.trackStepIndex[id] = 0;
       this.liveTrackSteps[id] = 0;
@@ -390,6 +408,9 @@ export class StudioAudioEngine {
     }
     if (this.onTrackStepsCallback) {
       this.onTrackStepsCallback({ ...this.liveTrackSteps });
+    }
+    if (this.onLaneStepsCallback) {
+      this.onLaneStepsCallback({});
     }
   }
 
@@ -402,8 +423,15 @@ export class StudioAudioEngine {
   }
 
   // Unlimited-length real-time audio recording (MediaRecorder on live Master output)
-  public startLiveAudioCapture(): boolean {
-    this.ensureContext();
+  public async startLiveAudioCapture(): Promise<boolean> {
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Ignore resume failure
+      }
+    }
     if (!this.streamDest || typeof MediaRecorder === 'undefined') {
       return false;
     }
@@ -427,7 +455,7 @@ export class StudioAudioEngine {
       }
     };
 
-    this.mediaRecorder.start(500);
+    this.mediaRecorder.start(250);
     return true;
   }
 
@@ -459,6 +487,13 @@ export class StudioAudioEngine {
       };
 
       if (recorder.state !== 'inactive') {
+        if (recorder.state === 'recording' && typeof recorder.requestData === 'function') {
+          try {
+            recorder.requestData();
+          } catch {
+            // Ignore browsers that throw on final requestData
+          }
+        }
         recorder.stop();
       } else {
         const blob = new Blob(this.recordedChunks, { type: mimeType });
@@ -493,12 +528,14 @@ export class StudioAudioEngine {
       this.currentStep = (this.currentStep + 1) % totalSteps;
     }
 
-    // Independent per-instrument track schedulers honoring track.speedMultiplier
+    // Independent per-instrument & per-lane schedulers
     const anySolo = INSTRUMENT_ORDER.some((id) => this.project!.tracks[id]?.solo);
+    const activeCustomLaneKeys = new Set<string>();
 
     INSTRUMENT_ORDER.forEach((id) => {
       const track = this.project!.tracks[id];
       if (!track) return;
+      const customNoteSpeeds = track.noteSpeeds ?? {};
       const speed = Math.max(0.25, Math.min(4, track.speedMultiplier ?? 1));
       const trackStepDur = baseStepDur / speed;
 
@@ -506,11 +543,14 @@ export class StudioAudioEngine {
         this.nextTrackTime[id] = this.ctx!.currentTime;
       }
 
+      const laneSeedTime = this.nextTrackTime[id];
+      const laneSeedStep = this.trackStepIndex[id] % totalSteps;
+
       while (this.nextTrackTime[id] < this.ctx!.currentTime + scheduleAheadTime) {
         const trackStepSnap = this.trackStepIndex[id] % totalSteps;
         const scheduleAt = this.nextTrackTime[id];
 
-        this.scheduleSingleTrackStep(id, trackStepSnap, scheduleAt, trackStepDur, anySolo);
+        this.scheduleSingleTrackStep(id, trackStepSnap, scheduleAt, trackStepDur, anySolo, customNoteSpeeds);
 
         const delayMs = Math.max(0, (scheduleAt - this.ctx!.currentTime) * 1000);
         window.setTimeout(() => {
@@ -525,6 +565,56 @@ export class StudioAudioEngine {
         this.nextTrackTime[id] += trackStepDur;
         this.trackStepIndex[id] = (this.trackStepIndex[id] + 1) % totalSteps;
       }
+
+      // Independent per-lane / per-MIDI-note speed schedulers
+      Object.entries(customNoteSpeeds).forEach(([midiKey, rawLaneSpeed]) => {
+        const midi = Number(midiKey);
+        if (!Number.isFinite(midi) || typeof rawLaneSpeed !== 'number') return;
+        const laneSpeed = Math.max(0.25, Math.min(4, rawLaneSpeed));
+        const laneKey = `${id}:${midi}`;
+        activeCustomLaneKeys.add(laneKey);
+
+        let state = this.laneSchedulers.get(laneKey);
+        if (!state) {
+          state = {
+            nextTime: laneSeedTime,
+            stepIndex: laneSeedStep,
+          };
+          this.laneSchedulers.set(laneKey, state);
+        }
+        if (state.nextTime < this.ctx!.currentTime - 0.15) {
+          state.nextTime = this.ctx!.currentTime;
+        }
+
+        const laneStepDur = baseStepDur / laneSpeed;
+        while (state.nextTime < this.ctx!.currentTime + scheduleAheadTime) {
+          const laneStepSnap = state.stepIndex % totalSteps;
+          const scheduleAt = state.nextTime;
+
+          this.scheduleSingleLaneNote(id, midi, laneStepSnap, scheduleAt, laneStepDur, anySolo);
+
+          const delayMs = Math.max(0, (scheduleAt - this.ctx!.currentTime) * 1000);
+          window.setTimeout(() => {
+            if (this.isPlaying) {
+              this.liveLaneSteps[laneKey] = laneStepSnap;
+              if (this.onLaneStepsCallback) {
+                this.onLaneStepsCallback({ ...this.liveLaneSteps });
+              }
+            }
+          }, delayMs);
+
+          state.nextTime += laneStepDur;
+          state.stepIndex = (state.stepIndex + 1) % totalSteps;
+        }
+      });
+    });
+
+    // Clean up removed custom lane schedulers
+    Array.from(this.laneSchedulers.keys()).forEach((k) => {
+      if (!activeCustomLaneKeys.has(k)) {
+        this.laneSchedulers.delete(k);
+        delete this.liveLaneSteps[k];
+      }
     });
   }
 
@@ -533,7 +623,8 @@ export class StudioAudioEngine {
     step: number,
     time: number,
     stepDur: number,
-    anySolo: boolean
+    anySolo: boolean,
+    customNoteSpeeds: Record<number, number> = {}
   ): void {
     if (!this.ctx || !this.project) return;
     const track = this.project.tracks[id];
@@ -541,8 +632,12 @@ export class StudioAudioEngine {
     const audible = !track.muted && (!anySolo || track.solo);
     if (!audible) return;
 
-    const notes = track.steps[step];
-    if (!notes || notes.length === 0) return;
+    const allNotes = track.steps[step];
+    if (!allNotes || allNotes.length === 0) return;
+
+    // Exclude notes handled by independent custom per-lane speed schedulers
+    const notes = allNotes.filter((m) => customNoteSpeeds[m] === undefined);
+    if (notes.length === 0) return;
 
     const nodes = this.trackNodes[id];
     if (!nodes) return;
@@ -562,19 +657,12 @@ export class StudioAudioEngine {
       targetDest = stepBus;
     }
 
-    const noteDur =
-      id === 'strings'
-        ? stepDur * 4
-        : id === 'subbass'
-        ? stepDur * 2.5
-        : id === 'guitar' || id === 'piano'
-        ? stepDur * 2.2
-        : stepDur * 1.4;
-
     const transpose = id === 'drums' ? 0 : Math.max(-12, Math.min(12, track.transpose ?? 0));
 
     notes.forEach((midi, idx) => {
       const shiftedMidi = Math.max(21, Math.min(108, midi + transpose));
+      const stepSpan = track.stepLengths?.[`${step}:${midi}`] ?? 1;
+      const noteDur = this.computeNoteDuration(id, stepDur, stepSpan);
       triggerInstrumentVoice({
         ctx: this.ctx!,
         destination: targetDest,
@@ -591,14 +679,87 @@ export class StudioAudioEngine {
     this.trackActivity[id] = Math.min(1, track.volume * 0.95);
   }
 
-  public playLiveNotes(instrument: InstrumentId, notes: number[], velocity = 0.88): void {
+  private computeNoteDuration(id: InstrumentId, stepDur: number, stepSpan: number): number {
+    const span = Math.max(1, stepSpan);
+    if (span > 1) {
+      return stepDur * span * (id === 'strings' ? 1.25 : 1.06);
+    }
+    return id === 'strings'
+      ? stepDur * 4
+      : id === 'subbass'
+      ? stepDur * 2.5
+      : id === 'guitar' || id === 'piano'
+      ? stepDur * 2.2
+      : stepDur * 1.4;
+  }
+
+  private scheduleSingleLaneNote(
+    id: InstrumentId,
+    midi: number,
+    step: number,
+    time: number,
+    stepDur: number,
+    anySolo: boolean
+  ): void {
+    if (!this.ctx || !this.project) return;
+    const track = this.project.tracks[id];
+    if (!track) return;
+    const audible = !track.muted && (!anySolo || track.solo);
+    if (!audible) return;
+
+    const notes = track.steps[step];
+    if (!notes || !notes.includes(midi)) return;
+
+    const nodes = this.trackNodes[id];
+    if (!nodes) return;
+
+    const stepReverb = track.stepReverbs?.[step] ?? 0;
+    let targetDest: AudioNode = nodes.input;
+
+    if (stepReverb > 0 && this.convolverNode) {
+      const stepBus = this.ctx.createGain();
+      stepBus.connect(nodes.input);
+
+      const stepRevGain = this.ctx.createGain();
+      stepRevGain.gain.setValueAtTime(stepReverb * track.volume * 1.15, time);
+      stepBus.connect(stepRevGain);
+      stepRevGain.connect(this.convolverNode);
+      targetDest = stepBus;
+    }
+
+    const stepSpan = track.stepLengths?.[`${step}:${midi}`] ?? 1;
+    const noteDur = this.computeNoteDuration(id, stepDur, stepSpan);
+
+    const transpose = id === 'drums' ? 0 : Math.max(-12, Math.min(12, track.transpose ?? 0));
+    const shiftedMidi = Math.max(21, Math.min(108, midi + transpose));
+    triggerInstrumentVoice({
+      ctx: this.ctx,
+      destination: targetDest,
+      instrument: id,
+      variant: track.variant,
+      midi: shiftedMidi,
+      time,
+      duration: noteDur,
+      velocity: 0.85,
+      strumIndex: 0,
+    });
+
+    this.trackActivity[id] = Math.min(1, track.volume * 0.95);
+  }
+
+  public playLiveNotes(
+    instrument: InstrumentId,
+    notes: number[],
+    velocity = 0.88,
+    durationSec?: number
+  ): void {
     const ctx = this.ensureContext();
     const nodes = this.trackNodes[instrument];
     const track = this.project?.tracks[instrument];
     if (!nodes || !track) return;
 
     const now = ctx.currentTime + 0.005;
-    const dur =
+    const defaultDur =
       instrument === 'strings'
         ? 1.1
         : instrument === 'subbass'
@@ -606,6 +767,7 @@ export class StudioAudioEngine {
         : instrument === 'guitar' || instrument === 'piano'
         ? 0.85
         : 0.45;
+    const dur = typeof durationSec === 'number' && durationSec > 0 ? durationSec : defaultDur;
 
     const transpose =
       instrument === 'drums' ? 0 : Math.max(-12, Math.min(12, track.transpose ?? 0));
@@ -652,7 +814,33 @@ export class StudioAudioEngine {
     const sampleRate = 44100;
     const stepDur = 60 / project.bpm / 4;
     const musicDuration = project.stepCount * stepDur * loopCount;
-    const tailDuration = 2.4;
+    const anySolo = INSTRUMENT_ORDER.some((id) => project.tracks[id]?.solo);
+
+    // Compute enough tail time so stretched notes and reverb/delay rings never clip
+    let longestStretchedTail = 2.6;
+    INSTRUMENT_ORDER.forEach((id) => {
+      const track = project.tracks[id];
+      if (!track) return;
+      const audible = !track.muted && (!anySolo || track.solo);
+      if (!audible) return;
+      const trackSpeed = Math.max(0.25, Math.min(4, track.speedMultiplier ?? 1));
+      const customNoteSpeeds = track.noteSpeeds ?? {};
+      Object.entries(track.steps).forEach(([stepKey, notes]) => {
+        const stepNum = Number(stepKey);
+        if (!Array.isArray(notes) || stepNum >= project.stepCount) return;
+        notes.forEach((midi) => {
+          const laneSpeed = customNoteSpeeds[midi];
+          const effSpeed =
+            typeof laneSpeed === 'number' ? Math.max(0.25, Math.min(4, laneSpeed)) : trackSpeed;
+          const effStepDur = stepDur / effSpeed;
+          const stepSpan = track.stepLengths?.[`${stepNum}:${midi}`] ?? 1;
+          const noteDur = this.computeNoteDuration(id, effStepDur, stepSpan);
+          longestStretchedTail = Math.max(longestStretchedTail, noteDur + 1.8);
+        });
+      });
+    });
+
+    const tailDuration = Math.min(10, longestStretchedTail);
     const totalDuration = musicDuration + tailDuration;
     const totalFrames = Math.ceil(totalDuration * sampleRate);
 
@@ -661,7 +849,7 @@ export class StudioAudioEngine {
 
     const masterGain = offline.createGain();
     masterGain.gain.setValueAtTime(project.master.masterVolume, 0);
-    masterGain.gain.setValueAtTime(project.master.masterVolume, Math.max(0, totalDuration - 0.6));
+    masterGain.gain.setValueAtTime(project.master.masterVolume, Math.max(0, totalDuration - 0.5));
     masterGain.gain.linearRampToValueAtTime(0, totalDuration);
 
     const warmthFilter = offline.createBiquadFilter();
@@ -682,7 +870,7 @@ export class StudioAudioEngine {
     reverbHP.type = 'highpass';
     reverbHP.frequency.value = 250;
     const reverbReturn = offline.createGain();
-    reverbReturn.gain.value = Math.max(0.28, project.master.reverbMix * 0.85);
+    reverbReturn.gain.value = project.master.reverbMix * 0.85;
 
     convolver.connect(reverbHP);
     reverbHP.connect(reverbReturn);
@@ -708,7 +896,6 @@ export class StudioAudioEngine {
     compressor.connect(masterGain);
     masterGain.connect(offline.destination);
 
-    const anySolo = INSTRUMENT_ORDER.some((id) => project.tracks[id]?.solo);
     const trackInputs: Partial<Record<InstrumentId, GainNode>> = {};
 
     INSTRUMENT_ORDER.forEach((id) => {
@@ -739,10 +926,12 @@ export class StudioAudioEngine {
     });
 
     if (this.backingBuffer) {
+      const backingFadeStart = 0.02 + musicDuration;
+      const backingFadeEnd = Math.min(totalDuration, backingFadeStart + 0.45);
       const backingOfflineGain = offline.createGain();
       backingOfflineGain.gain.setValueAtTime(this.backingVolume, 0);
-      backingOfflineGain.gain.setValueAtTime(this.backingVolume, Math.max(0, musicDuration));
-      backingOfflineGain.gain.linearRampToValueAtTime(0, totalDuration);
+      backingOfflineGain.gain.setValueAtTime(this.backingVolume, backingFadeStart);
+      backingOfflineGain.gain.linearRampToValueAtTime(0, backingFadeEnd);
 
       const backingSrc = offline.createBufferSource();
       backingSrc.buffer = this.backingBuffer;
@@ -764,25 +953,21 @@ export class StudioAudioEngine {
       const baseDest = trackInputs[id];
       if (!baseDest) return;
 
+      const customNoteSpeeds = track.noteSpeeds ?? {};
       const speed = Math.max(0.25, Math.min(4, track.speedMultiplier ?? 1));
       const trackStepDur = stepDur / speed;
-      const noteDur =
-        id === 'strings'
-          ? trackStepDur * 4
-          : id === 'subbass'
-          ? trackStepDur * 2.5
-          : id === 'guitar' || id === 'piano'
-          ? trackStepDur * 2.2
-          : trackStepDur * 1.4;
 
       let gStep = 0;
-      let elapsed = 0;
-      while (elapsed < musicDuration - 0.001) {
+      while (true) {
+        const elapsed = gStep * trackStepDur;
+        if (elapsed >= musicDuration - 0.001) break;
+
         const step = gStep % project.stepCount;
         const time = elapsed + 0.02;
 
-        const notes = track.steps[step];
-        if (notes && notes.length > 0) {
+        const rawNotes = track.steps[step] ?? [];
+        const notes = rawNotes.filter((m) => customNoteSpeeds[m] === undefined);
+        if (notes.length > 0) {
           const stepReverb = track.stepReverbs?.[step] ?? 0;
           let dest: AudioNode = baseDest;
 
@@ -800,6 +985,8 @@ export class StudioAudioEngine {
 
           notes.forEach((midi, idx) => {
             const shiftedMidi = Math.max(21, Math.min(108, midi + transpose));
+            const stepSpan = track.stepLengths?.[`${step}:${midi}`] ?? 1;
+            const noteDur = this.computeNoteDuration(id, trackStepDur, stepSpan);
             triggerInstrumentVoice({
               ctx: offline,
               destination: dest,
@@ -814,9 +1001,58 @@ export class StudioAudioEngine {
           });
         }
 
-        elapsed += trackStepDur;
         gStep += 1;
       }
+
+      // Render independent per-lane custom speeds offline into WAV
+      Object.entries(customNoteSpeeds).forEach(([midiKey, rawLaneSpeed]) => {
+        const midi = Number(midiKey);
+        if (!Number.isFinite(midi) || typeof rawLaneSpeed !== 'number') return;
+        const laneSpeed = Math.max(0.25, Math.min(4, rawLaneSpeed));
+        const laneStepDur = stepDur / laneSpeed;
+
+        let lStep = 0;
+        while (true) {
+          const lElapsed = lStep * laneStepDur;
+          if (lElapsed >= musicDuration - 0.001) break;
+
+          const step = lStep % project.stepCount;
+          const notes = track.steps[step];
+          if (notes && notes.includes(midi)) {
+            const time = lElapsed + 0.02;
+            const stepReverb = track.stepReverbs?.[step] ?? 0;
+            let dest: AudioNode = baseDest;
+
+            if (stepReverb > 0) {
+              const stepBus = offline.createGain();
+              stepBus.connect(baseDest);
+              const stepRevGain = offline.createGain();
+              stepRevGain.gain.setValueAtTime(stepReverb * track.volume * 1.15, time);
+              stepBus.connect(stepRevGain);
+              stepRevGain.connect(convolver);
+              dest = stepBus;
+            }
+
+            const transpose = id === 'drums' ? 0 : Math.max(-12, Math.min(12, track.transpose ?? 0));
+            const shiftedMidi = Math.max(21, Math.min(108, midi + transpose));
+            const stepSpan = track.stepLengths?.[`${step}:${midi}`] ?? 1;
+            const laneNoteDur = this.computeNoteDuration(id, laneStepDur, stepSpan);
+            triggerInstrumentVoice({
+              ctx: offline,
+              destination: dest,
+              instrument: id,
+              variant: track.variant,
+              midi: shiftedMidi,
+              time,
+              duration: laneNoteDur,
+              velocity: 0.85,
+              strumIndex: 0,
+            });
+          }
+
+          lStep += 1;
+        }
+      });
     });
 
     onProgress?.(60);

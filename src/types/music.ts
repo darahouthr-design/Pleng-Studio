@@ -7,7 +7,7 @@ export type InstrumentId =
   | 'strings'
   | 'lead';
 
-export type DrumMidiNote = 36 | 38 | 42 | 39; // 36=Kick, 38=Snare, 42=Hi-Hat, 39=Clap/Perc
+export type DrumMidiNote = 36 | 38 | 41 | 45 | 48 | 42 | 49 | 51 | 39;
 
 export interface InstrumentVariantOption {
   id: string;
@@ -35,8 +35,10 @@ export interface TrackConfig {
   muted: boolean;
   solo: boolean;
   speedMultiplier: number; // 0.25 to 4 (default 1x)
+  noteSpeeds?: Record<number, number>; // optional per-lane / per-note MIDI speed multiplier (0.25 to 2.5)
   transpose: number; // -12 to +12 semitones per track Key offset (default 0)
   steps: Record<number, number[]>; // step index (0..499) -> array of MIDI note numbers
+  stepLengths?: Record<string, number>; // "${step}:${midi}" -> stretched step count (default 1)
   stepReverbs: Record<number, number>; // step index (0..499) -> extra step reverb amount (0..1)
 }
 
