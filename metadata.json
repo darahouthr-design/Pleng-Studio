@@ -1,0 +1,6 @@
+{
+  "name": "Pleng Studio - កម្មវិធីបង្កើតភ្លេង",
+  "description": "កម្មវិធីបង្កើត និង Mix ភ្លេងដោយមាន បាស់ ហ្គីតា ព្យាណូ ស្គរ និងឧបករណ៍ជាច្រើនទៀត ព្រមទាំងអាចទាញយករក្សាទុកក្នុងទូរស័ព្ទដៃបាន។",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
